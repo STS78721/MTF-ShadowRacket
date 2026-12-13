@@ -19,6 +19,7 @@
 
 extern "C" {
 #include "cfg.h"
+#include "game_profile.h"
 #include "platform/platform.h"
 #include "ui_text.h"
 // host.h pulls in cpu.h, which is C only: the one function needed from it, as declared there.
@@ -238,7 +239,8 @@ int opt_save_tick(int force) {
     g_save_at = 0;
     if (!cfg_save() && !g_save_logged) {
         g_save_logged = true;
-        rt_log("menu: could not write settings.ini; the changed settings hold for this session");
+        rt_log("menu: could not write %s; the changed settings hold for this session",
+               game_profile()->ini_name ? game_profile()->ini_name : "mtf.ini");
     }
     return 0;
 }

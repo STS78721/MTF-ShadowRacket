@@ -46,6 +46,13 @@ extern "C" {
 #include "sysinfo.h"
 #include "ui/menu.h"
 #include "ui_text.h"
+#include "vk_dlss.h"
+#include "vk_fg.h"
+#include "vk_framewarp.h"
+#include "vk_fsr4.h"
+#include "vk_fsr_fg.h"
+#include "vk_xefg.h"
+#include "vk_xess.h"
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void vk_queue_lock(void);
 void vk_queue_unlock(void);
@@ -61,6 +68,7 @@ int vk_gpu_is_rx9000(void);
 int vk_gpu_is_intel(void);
 int vk_gpu_is_intel_arc(void);
 int vk_has_amd_antilag(void);
+int vk_has_reflex(void);
 int vk_fg_active_multiplier(void);
 
 double frame_step_limit_hz(void);
@@ -212,9 +220,11 @@ static float menu_scale(uint32_t h) {
 
 static int menu_theme_kind(void) {
     const char *v = cfg_value("NS2_MENU_THEME");
-    if (!strcmp(v, "light")) return mkw_theme::THEME_LIGHT;
-    if (!strcmp(v, "dark")) return mkw_theme::THEME_DARK;
-    return mkw_theme::THEME_TENNIS;
+    if (!v || !*v) v = game_profile()->default_menu_theme;
+    if (v && !strcmp(v, "storybook")) return mkw_theme::THEME_STORYBOOK;
+    if (v && !strcmp(v, "tennis")) return mkw_theme::THEME_TENNIS;
+    if (v && !strcmp(v, "light")) return mkw_theme::THEME_LIGHT;
+    return mkw_theme::THEME_DARK;
 }
 
 // Switch 2 System Settings style (ui/theme.h): Tennis Court (default), Light, or Dark.
@@ -253,7 +263,7 @@ static void make_context(void) {
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
-    io.BackendPlatformName = "dkb_menu";
+    io.BackendPlatformName = "ns2_menu";
     style_init(g_base_style);
     ImGui::GetStyle() = g_base_style;
     g_ctx_ok = 1;
@@ -283,7 +293,7 @@ static int vk_up(const MenuTarget *t) {
     ii.Queue = t->queue;
     ii.DescriptorPoolSize = 16;
     ii.MinImageCount = 2;
-    ii.ImageCount = 4;   // vertex buffers rotate per recorded frame: more than gfx_present.c's 2 frames in flight
+    ii.ImageCount = 8;   // vertex buffers rotate per recorded frame: headroom for 4x FrameGen + 4 frames in flight
     ii.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
     ii.UseDynamicRendering = true;
     g_vk_fmt = t->format;
@@ -427,8 +437,8 @@ static void test_parse(void) {
                 TestSet &t = g_test.sets[g_test.n_sets++];
                 t.frame = f;
                 int kn = (int)(eq - s), vn = (int)(s + n - eq - 1);
-                bool has_pfx = !strncmp(s, "NS2_", 4) || !strncmp(s, "TOTK_", 5) || !strncmp(s, "DKB_", 4) ||
-                               !strncmp(s, "MKW_", 4) || !strncmp(s, "MTF_", 4);
+                bool has_pfx = !strncmp(s, "NS2_", 4) || !strncmp(s, "YATMB_", 6) || !strncmp(s, "TOTK_", 5) ||
+                               !strncmp(s, "DKB_", 4) || !strncmp(s, "MKW_", 4) || !strncmp(s, "MTF_", 4);
                 snprintf(t.key, sizeof t.key, "%s%.*s", has_pfx ? "" : "NS2_", kn, s);
                 snprintf(t.value, sizeof t.value, "%.*s", vn, eq + 1);
             }
@@ -525,7 +535,7 @@ static void row_game_lang(void) {
     static const struct { const char *code; UiTextId name; } langs[] = {
         {"en-US", UI_MENU_LANGNAME_EN}, {"ja", UI_MENU_LANGNAME_JA}, {"fr", UI_MENU_LANGNAME_FR},
         {"de", UI_MENU_LANGNAME_DE}, {"it", UI_MENU_LANGNAME_IT}, {"es", UI_MENU_LANGNAME_ES},
-        {"nl", UI_MENU_LANGNAME_NL}, {"ru", UI_MENU_LANGNAME_RU},
+        {"nl", UI_MENU_LANGNAME_NL}, {"pt-BR", UI_MENU_LANGNAME_PT_BR}, {"ru", UI_MENU_LANGNAME_RU},
         {"zh-Hans", UI_MENU_LANGNAME_ZH_HANS}, {"zh-Hant", UI_MENU_LANGNAME_ZH_HANT}, {"ko", UI_MENU_LANGNAME_KO},
     };
     enum { N = sizeof langs / sizeof *langs + 1 };
@@ -537,8 +547,10 @@ static void row_game_lang(void) {
     const char *now = cfg_value("NS2_LANG");
     int cur = *now ? -1 : 0;
     int skip_ru = game_profile_has(GAME_QUIRK_NO_RU);
+    int show_pt_br = game_profile_has(GAME_QUIRK_PT_BR);
     for (int i = 0; i < (int)(sizeof langs / sizeof *langs); i++) {
         if (skip_ru && !strcmp(langs[i].code, "ru")) continue;
+        if (!show_pt_br && !strcmp(langs[i].code, "pt-BR")) continue;
         vals[n] = langs[i].code;
         names[n] = menu_text(langs[i].name);
         if (*now && !strcmp(ui_text_lang(now), ui_text_lang(vals[n]))) cur = n;   // en-GB is English too
@@ -656,28 +668,143 @@ static void tab_graphics(float scale) {
         opt_choice_list("NS2_RESOLUTION", UI_MENU_RESOLUTION, vals, names, 6, UI_MENU_RESOLUTION_DESC);
     }
     {
+        static const char *const asp_vals[] = {"fit", "auto", "16:9", "21:9", "16:10", "stretch"};
+        static const char *const asp_names[] = {"16:9 (Fit)", "Auto (Display)", "16:9", "21:9 Ultrawide", "16:10", "Stretch"};
+        opt_choice_list("NS2_ASPECT", UI_MENU_ASPECT, asp_vals, asp_names, 6, UI_MENU_ASPECT_DESC);
+    }
+    if (game_profile_has(GAME_QUIRK_UE5_CVAR_RES)) {
+        static const char *const rs_vals[] = {"game", "33", "50", "58", "67", "75", "85", "100", "125", "150"};
+        static const char *const rs_names[] = {"Game Default", "33% (Ultra Perf)", "50% (Performance)", "58% (Balanced)",
+                                               "67% (Quality)", "75% (Ultra Quality)", "85%", "100% (Native)", "125% (SSAA)", "150% (SSAA)"};
+        opt_choice_list("NS2_RENDER_SCALE", UI_MENU_RENDER_SCALE, rs_vals, rs_names, 10, UI_MENU_RENDER_SCALE_DESC);
+    }
+    {
         static const char *const vals[] = {"game", "2", "4", "8", "16"};
         const char *names[] = {menu_text(UI_MENU_ANISO_GAME), "2x", "4x", "8x", "16x"};
         opt_choice_list("NS2_ANISO", UI_MENU_ANISO, vals, names, 5, UI_MENU_ANISO_DESC);
     }
     {
-        static const char *const up_vals[] = {"fsr", "bilinear", "off"};
-        static const char *const up_names[] = {"AMD FSR 1.0", "Bilinear", "Off"};
-        opt_choice_list("NS2_UPSCALER", UI_MENU_UPSCALER, up_vals, up_names, 3, UI_MENU_UPSCALER_DESC);
-        if (!strcmp(cfg_value("NS2_UPSCALER"), "fsr"))
+        const char *u = cfg_value("NS2_UPSCALER");
+        // Golden Rule §9 parity: every title executes temporal upscalers either via native engine NVN2 EvaluateDlss
+        // (UE5) or the universal present-stage GPU optical-flow bridge (vk_temporal.c).
+        bool has_temporal_hook = true;
+#ifdef _WIN32
+        bool show_dlss = has_temporal_hook && (vk_gpu_is_nvidia() || !strcmp(u, "dlss"));
+        bool show_xess = has_temporal_hook;
+#else
+        bool show_dlss = has_temporal_hook && !strcmp(u, "dlss");
+        bool show_xess = has_temporal_hook && !strcmp(u, "xess");
+#endif
+        const char *up_vals[10], *up_names[10];
+        int up_n = 0;
+        up_vals[up_n] = "fsr";      up_names[up_n++] = "AMD FSR 1.0";
+        if (has_temporal_hook) {
+            up_vals[up_n] = "fsr4"; up_names[up_n++] = "AMD FSR 4 (4.1.2)";
+            up_vals[up_n] = "fsr3"; up_names[up_n++] = "AMD FSR 3.1";
+        }
+        if (show_dlss) {
+            up_vals[up_n] = "dlss"; up_names[up_n++] = "NVIDIA DLSS (Streamline)";
+        }
+        if (show_xess) {
+            up_vals[up_n] = "xess"; up_names[up_n++] = "Intel XeSS 2 / 3";
+        }
+        up_vals[up_n] = "nis";      up_names[up_n++] = "NVIDIA NIS";
+        up_vals[up_n] = "mako";     up_names[up_n++] = "MAKO Scaler";
+        up_vals[up_n] = "bilinear"; up_names[up_n++] = "Bilinear";
+        up_vals[up_n] = "off";      up_names[up_n++] = "Off";
+        opt_choice_list("NS2_UPSCALER", UI_MENU_UPSCALER, up_vals, up_names, up_n, UI_MENU_UPSCALER_DESC);
+        bool is_temporal = has_temporal_hook && (!strcmp(u, "dlss") || !strcmp(u, "fsr4") || !strcmp(u, "fsr3") || !strcmp(u, "xess"));
+        if (is_temporal) {
+            static const char *const dp_vals[] = {"native", "ultra_quality", "quality", "balanced", "performance", "ultra_performance"};
+            static const char *const dp_names[] = {"Native AA / DLAA (100%)", "Ultra Quality (77%)", "Quality (67%)",
+                                                   "Balanced (58%)", "Performance (50%)", "Ultra Performance (33%)"};
+            opt_choice_list("NS2_UPSCALER_PRESET", UI_MENU_UPSCALE_PRESET, dp_vals, dp_names, 6, UI_MENU_UPSCALE_PRESET_DESC);
+        }
+        if (has_temporal_hook && !strcmp(u, "dlss")) {
+            static const char *const dm_vals[] = {"auto", "transformer2", "transformer", "cnn"};
+            static const char *const dm_names[] = {"Auto", "Transformer 2 (DLSS 4.5 M/L)", "Transformer (DLSS 4 K)", "CNN (Preset F)"};
+            opt_choice_list("NS2_DLSS_MODEL", UI_MENU_DLSS_MODEL, dm_vals, dm_names, 4, UI_MENU_DLSS_MODEL_DESC);
+        } else if (has_temporal_hook && !strcmp(u, "fsr4")) {
+            static const char *const fm_vals[] = {"auto", "lite"};
+            static const char *const fm_names[] = {"Auto (GPU Optimal)", "INT8 Lite (Handheld / Fast)"};
+            opt_choice_list("NS2_FSR4_MODEL", UI_MENU_FSR4_MODEL, fm_vals, fm_names, 2, UI_MENU_FSR4_MODEL_DESC);
+        }
+        if (!strcmp(u, "fsr4") || !strcmp(u, "fsr3") || !strcmp(u, "fsr") || !strcmp(u, "nis") || !strcmp(u, "mako")) {
             opt_slider("NS2_SHARPNESS", UI_MENU_SHARPNESS, 0, 100, UI_MENU_SHARPNESS_DESC, 5, "%.0f %%");
+        }
     }
     {
-        static const char *const fg_vals[] = {"off", "msm_fg", "fsr3_fg", "xefg"};
-        static const char *const fg_names[] = {"Off", "Nodix SMFG", "AMD FSR 3 FG", "Intel XeFG"};
-        opt_choice_list("NS2_FG_MODE", UI_MENU_FG_MODE, fg_vals, fg_names, 4, UI_MENU_FG_MODE_DESC);
-        if (strcmp(cfg_value("NS2_FG_MODE"), "off") != 0) {
-            static const char *const mult_vals[] = {"2x", "3x", "4x"};
-            opt_choice_list("NS2_FG_MULT", UI_MENU_FG_MULT, mult_vals, mult_vals, 3, UI_MENU_FG_MULT_DESC);
-            static const char *const ll_vals[] = {"auto", "boost", "on", "off"};
-            static const char *const ll_names[] = {"Automatic", "On + Boost", "On", "Off"};
-            opt_choice_list("NS2_LOW_LATENCY", UI_MENU_LOW_LATENCY, ll_vals, ll_names, 4, UI_MENU_LOW_LATENCY_DESC);
+        const char *cur_fg = cfg_value("NS2_FG_MODE");
+        bool has_temporal_hook = true;
+#ifdef _WIN32
+        bool show_dlss_fg = has_temporal_hook && (vk_gpu_is_rtx40_plus() || vk_dlssg_available() || !strcmp(cur_fg, "dlss_fg"));
+        bool show_fsr_fg = vk_fsr_fg_available() || !strcmp(cur_fg, "fsr3_fg") || !strcmp(cur_fg, "fsr4_fg") || !strcmp(cur_fg, "fsr_fg");
+        bool show_xefg = vk_xefg_available() || !strcmp(cur_fg, "xefg") || !strcmp(cur_fg, "xess_fg");
+#else
+        bool show_dlss_fg = has_temporal_hook && !strcmp(cur_fg, "dlss_fg");
+        bool show_fsr_fg = !strcmp(cur_fg, "fsr3_fg") || !strcmp(cur_fg, "fsr4_fg") || !strcmp(cur_fg, "fsr_fg");
+        bool show_xefg = !strcmp(cur_fg, "xefg") || !strcmp(cur_fg, "xess_fg");
+#endif
+        const char *fg_vals[5], *fg_names[5];
+        int fg_n = 0;
+        fg_vals[fg_n] = "off";          fg_names[fg_n++] = "Off";
+        if (show_dlss_fg) {
+            fg_vals[fg_n] = "dlss_fg";  fg_names[fg_n++] = "NVIDIA DLSS FG (Streamline)";
         }
+        if (show_fsr_fg) {
+            fg_vals[fg_n] = "fsr3_fg";  fg_names[fg_n++] = "AMD FSR Frame Gen (Native Vulkan)";
+        }
+        if (show_xefg) {
+            fg_vals[fg_n] = "xefg";     fg_names[fg_n++] = "Intel XeSS-FG (DX12 Interop)";
+        }
+        fg_vals[fg_n] = "optical_flow"; fg_names[fg_n++] = "Optical Flow (GPU)";
+        int cur_idx = 0;
+        for (int i = 0; i < fg_n; i++) {
+            if (!strcmp(fg_vals[i], cur_fg)) { cur_idx = i; break; }
+            if (!strcmp(fg_vals[i], "fsr3_fg") && (!strcmp(cur_fg, "fsr4_fg") || !strcmp(cur_fg, "fsr_fg"))) { cur_idx = i; break; }
+            if (!strcmp(fg_vals[i], "xefg") && !strcmp(cur_fg, "xess_fg")) { cur_idx = i; break; }
+        }
+        if (cur_idx == 0 && cur_fg && strcmp(cur_fg, "off") != 0) cur_idx = fg_n - 1;
+        opt_choice_list("NS2_FG_MODE", UI_MENU_FG_MODE, fg_vals, fg_names, fg_n, UI_MENU_FG_MODE_DESC, cur_idx);
+        if (cur_idx > 0) {
+            bool is_dlss_fg = !strcmp(fg_vals[cur_idx], "dlss_fg");
+            bool is_fsr_fg = !strcmp(fg_vals[cur_idx], "fsr3_fg");
+            bool is_xefg = !strcmp(fg_vals[cur_idx], "xefg");
+            bool is_of = !strcmp(fg_vals[cur_idx], "optical_flow");
+            if (is_dlss_fg && (vk_gpu_is_rtx50() || vk_dlssg_max_mult() >= 6)) {
+                static const char *const mult_vals[] = {"2x", "3x", "4x", "6x"};
+                static const char *const mult_names[] = {"2x (2x FPS)", "3x (3x FPS)", "4x (4x FPS)", "6x (RTX 50 MFG)"};
+                opt_choice_list("NS2_FG_MULT", UI_MENU_FG_MULT, mult_vals, mult_names, 4, UI_MENU_FG_MULT_DESC);
+            } else if (!is_fsr_fg) {
+                static const char *const mult_vals[] = {"2x", "3x", "4x"};
+                static const char *const mult_names[] = {"2x (2x FPS)", "3x (3x FPS)", "4x (4x FPS)"};
+                opt_choice_list("NS2_FG_MULT", UI_MENU_FG_MULT, mult_vals, mult_names, 3, UI_MENU_FG_MULT_DESC);
+            }
+            if (is_of)
+                opt_slider("NS2_FG_FLOW", UI_MENU_FG_FLOW, 10, 100, UI_MENU_FG_FLOW_DESC, 5, "%.0f %%");
+            (void)is_xefg;
+        }
+    }
+    if (vk_has_reflex()) {
+        static const char *const ref_vals[] = {"off", "on", "boost"};
+        static const char *const ref_names[] = {"Off", "On", "On + Boost"};
+        opt_choice_list("NS2_REFLEX", UI_MENU_REFLEX, ref_vals, ref_names, 3, UI_MENU_REFLEX_DESC);
+    }
+    if (vk_has_amd_antilag()) {
+        static const char *const al_vals[] = {"off", "on"};
+        static const char *const al_names[] = {"Off", "On"};
+        opt_choice_list("NS2_ANTILAG2", UI_MENU_ANTILAG2, al_vals, al_names, 2, UI_MENU_ANTILAG2_DESC);
+    }
+    if (vk_xell_available() || !strcmp(cfg_value("NS2_XELL"), "on")) {
+        static const char *const xell_vals[] = {"off", "on"};
+        static const char *const xell_names[] = {"Off", "On"};
+        opt_choice_list("NS2_XELL", UI_MENU_XELL, xell_vals, xell_names, 2, UI_MENU_XELL_DESC);
+    }
+    opt_toggle("NS2_FRAMEWARP", UI_MENU_FRAMEWARP, UI_MENU_FRAMEWARP_DESC);
+    if (cfg_bool("NS2_FRAMEWARP")) {
+        static const char *const fw_vals[] = {"auto", "rstick", "steer", "demo"};
+        static const char *const fw_names[] = {"Auto", "Camera stick", "Left stick", "Demo sweep"};
+        opt_choice_list("NS2_FRAMEWARP_MODE", UI_MENU_FRAMEWARP_MODE, fw_vals, fw_names, 4, UI_MENU_FRAMEWARP_MODE_DESC);
     }
     opt_end();
 }
@@ -707,9 +834,16 @@ static void tab_controls(float scale) {
     static const UiTextId layout[] = {UI_MENU_PAD_LAYOUT_AUTO, UI_MENU_PAD_LAYOUT_NINTENDO, UI_MENU_PAD_LAYOUT_XBOX,
                                       UI_MENU_PAD_LAYOUT_XBOX_PROMPTS};
     opt_choice("NS2_PAD_LAYOUT", UI_MENU_PAD_LAYOUT, layout, 4, UI_MENU_PAD_LAYOUT_DESC, pad_layout_note());
+    static const UiTextId backend[] = {UI_MENU_PAD_BACKEND_AUTO, UI_MENU_PAD_BACKEND_XINPUT, UI_MENU_PAD_BACKEND_ALL};
+    opt_choice("NS2_PAD_BACKEND", UI_MENU_PAD_BACKEND, backend, 3, UI_MENU_PAD_BACKEND_DESC);
     row_rumble();
     opt_toggle("NS2_MOTION", UI_MENU_MOTION, UI_MENU_MOTION_DESC);
     opt_slider("NS2_STICK_DEADZONE", UI_MENU_STICK_DEADZONE, 0, 50, UI_MENU_STICK_DEADZONE_DESC, 1, "%.0f %%");
+    opt_toggle("NS2_DUALSENSE", UI_MENU_DUALSENSE, UI_MENU_DUALSENSE_DESC);
+    if (cfg_bool("NS2_DUALSENSE")) {
+        opt_toggle("NS2_DUALSENSE_HAPTICS", UI_MENU_DUALSENSE_HAPTICS, UI_MENU_DUALSENSE_HAPTICS_DESC);
+        opt_toggle("NS2_DUALSENSE_TRIGGERS", UI_MENU_DUALSENSE_TRIGGERS, UI_MENU_DUALSENSE_TRIGGERS_DESC);
+    }
     binds_rows(scale);
     opt_end();
     binds_after_page();
@@ -727,13 +861,40 @@ static void reset_all(void) {
     rt_log("menu: reset %d settings to their defaults", done);
 }
 
+static void row_menu_theme(void) {
+    const char *def = game_profile()->default_menu_theme;
+    if (!def || !*def) def = "dark";
+    bool is_sb = !strcmp(def, "storybook");
+    bool is_tn = !strcmp(def, "tennis");
+    const char *vals[3], *names[3];
+    int n = 0;
+    if (is_sb) {
+        vals[n] = "";      names[n++] = menu_text(UI_MENU_THEME_STORYBOOK);
+        vals[n] = "light"; names[n++] = menu_text(UI_MENU_THEME_LIGHT);
+        vals[n] = "dark";  names[n++] = menu_text(UI_MENU_THEME_DARK);
+    } else if (is_tn) {
+        vals[n] = "";      names[n++] = menu_text(UI_MENU_THEME_TENNIS);
+        vals[n] = "light"; names[n++] = menu_text(UI_MENU_THEME_LIGHT);
+        vals[n] = "dark";  names[n++] = menu_text(UI_MENU_THEME_DARK);
+    } else {
+        vals[n] = "";      names[n++] = menu_text(UI_MENU_THEME_DARK);
+        vals[n] = "light"; names[n++] = menu_text(UI_MENU_THEME_LIGHT);
+    }
+    const char *now = cfg_value("NS2_MENU_THEME");
+    int cur = 0;
+    if (!strcmp(now, "light")) cur = 1;
+    else if (!strcmp(now, "dark") && n > 2) cur = 2;
+    else if (!*now || !strcmp(now, def)) cur = 0;
+    opt_choice_list("NS2_MENU_THEME", UI_MENU_THEME, vals, names, n,
+                    is_sb ? UI_MENU_THEME_DESC_STORYBOOK : UI_MENU_THEME_DESC, cur);
+}
+
 static void tab_system(float scale) {
     opt_begin("##system", scale);
     row_game_lang();
     static const UiTextId langs[] = {UI_MENU_MENU_LANG_AUTO, UI_MENU_LANGNAME_EN, UI_MENU_LANGNAME_RU};
     opt_choice("NS2_MENU_LANG", UI_MENU_MENU_LANG, langs, 3, UI_MENU_MENU_LANG_DESC);
-    static const UiTextId themes[] = {UI_MENU_THEME_TENNIS, UI_MENU_THEME_LIGHT, UI_MENU_THEME_DARK};
-    opt_choice("NS2_MENU_THEME", UI_MENU_THEME, themes, 3, UI_MENU_THEME_DESC);
+    row_menu_theme();
     bool ask = opt_button("##reset", UI_MENU_RESET, UI_MENU_RESET_DESC);
     opt_end();
     if (ask) ImGui::OpenPopup("##reset_confirm");   // at the level BeginPopupModal looks it up
@@ -952,6 +1113,169 @@ static void draw_shadow_racket_motif(ImDrawList *dl, ImVec2 o, float W, float H,
     }
 }
 
+static void draw_star_5(ImDrawList *dl, ImVec2 c, float r_out, float r_in, ImU32 fill, ImU32 stroke, float thick) {
+    ImVec2 pts[10];
+    for (int i = 0; i < 10; i++) {
+        float a = -1.5707963f + i * (3.14159265f / 5.0f);
+        float r = (i & 1) ? r_in : r_out;
+        pts[i] = ImVec2(c.x + cosf(a) * r, c.y + sinf(a) * r);
+    }
+    // Star is concave: draw 5 triangles from center to adjacent perimeter pairs
+    for (int i = 0; i < 10; i++)
+        dl->AddTriangleFilled(c, pts[i], pts[(i + 1) % 10], fill);
+    if (thick > 0.0f) dl->AddPolyline(pts, 10, stroke, ImDrawFlags_Closed, thick);
+}
+
+static void draw_spotted_egg(ImDrawList *dl, ImVec2 c, float rx, float ry, float angle, float alpha_f, float outline_px) {
+    int a_full = (int)lroundf(255.0f * alpha_f);
+    if (a_full <= 0) return;
+    float ca = cosf(angle), sa = sinf(angle);
+    auto rot = [&](float x, float y) { return ImVec2(c.x + x * ca - y * sa, c.y + x * sa + y * ca); };
+    // Smooth classic egg contour: narrower crown (y < 0), rounder base (y > 0)
+    constexpr int N = 32;
+    ImVec2 shell[N];
+    for (int i = 0; i < N; i++) {
+        float t = (float)i * (6.2831853f / N);
+        float yn = sinf(t);
+        float taper = 1.0f + 0.14f * yn - 0.05f * yn * yn;
+        shell[i] = rot(cosf(t) * rx * taper, yn * ry);
+    }
+    // Soft shadow behind egg base
+    dl->AddEllipseFilled(ImVec2(c.x + rx * 0.08f, c.y + ry * 0.94f), ImVec2(rx * 0.78f, ry * 0.16f),
+                         IM_COL32(6, 18, 10, (int)(90 * alpha_f)), 0.0f, 20);
+    // Creamy white shell fill + subtle lower-right shading layer
+    dl->AddConvexPolyFilled(shell, N, IM_COL32(252, 253, 246, a_full));
+    ImVec2 shade[N];
+    for (int i = 0; i < N; i++) {
+        float t = (float)i * (6.2831853f / N);
+        float yn = sinf(t);
+        float taper = 1.0f + 0.14f * yn - 0.05f * yn * yn;
+        float x = cosf(t) * rx * taper, y = yn * ry;
+        if (x < 0.0f) x *= 0.65f;
+        if (y < 0.0f) y *= 0.68f;
+        shade[i] = rot(x * 0.94f + rx * 0.06f, y * 0.94f + ry * 0.06f);
+    }
+    dl->AddConvexPolyFilled(shade, N, IM_COL32(224, 236, 224, (int)(75 * alpha_f)));
+    // Classic vibrant green spots (positioned neatly inside the egg silhouette)
+    struct Spot { float ux, uy, sx, sy, rot_a; };
+    static const Spot kSpots[] = {
+        {-0.30f,  0.04f, 0.30f, 0.27f, -0.20f},
+        { 0.34f, -0.26f, 0.24f, 0.22f,  0.30f},
+        { 0.30f,  0.40f, 0.28f, 0.24f, -0.25f},
+        {-0.10f, -0.62f, 0.22f, 0.17f,  0.10f},
+        {-0.46f,  0.52f, 0.20f, 0.18f,  0.35f},
+    };
+    ImU32 spot_col = IM_COL32(58, 206, 54, a_full);
+    ImU32 spot_hi = IM_COL32(106, 232, 88, (int)(120 * alpha_f));
+    for (const auto &s : kSpots) {
+        ImVec2 sc = rot(s.ux * rx, s.uy * ry);
+        dl->AddEllipseFilled(sc, ImVec2(s.sx * rx, s.sy * ry), spot_col, angle + s.rot_a, 18);
+        dl->AddEllipseFilled(ImVec2(sc.x - s.sx * rx * 0.16f, sc.y - s.sy * ry * 0.16f),
+                             ImVec2(s.sx * rx * 0.55f, s.sy * ry * 0.50f), spot_hi, angle + s.rot_a, 14);
+    }
+    // Glossy specular oval upper-left
+    dl->AddEllipseFilled(rot(-0.32f * rx, -0.34f * ry), ImVec2(rx * 0.16f, ry * 0.22f),
+                         IM_COL32(255, 255, 252, (int)(175 * alpha_f)), angle - 0.35f, 16);
+    // Crisp dark forest-green outline
+    dl->AddPolyline(shell, N, IM_COL32(24, 72, 32, a_full), ImDrawFlags_Closed, outline_px);
+}
+
+static void draw_open_storybook(ImDrawList *dl, ImVec2 c, float w, float h, float scale) {
+    // Warm storybook leather cover behind open cream parchment pages + crimson ribbon bookmark
+    float hw = w * 0.5f, hh = h * 0.5f;
+    ImVec2 cover_l[4] = {ImVec2(c.x - hw - 4 * scale, c.y - hh * 0.85f), ImVec2(c.x, c.y - hh * 0.55f),
+                         ImVec2(c.x, c.y + hh + 3 * scale), ImVec2(c.x - hw - 3 * scale, c.y + hh * 0.88f)};
+    ImVec2 cover_r[4] = {ImVec2(c.x, c.y - hh * 0.55f), ImVec2(c.x + hw + 4 * scale, c.y - hh * 0.85f),
+                         ImVec2(c.x + hw + 3 * scale, c.y + hh * 0.88f), ImVec2(c.x, c.y + hh + 3 * scale)};
+    dl->AddConvexPolyFilled(cover_l, 4, IM_COL32(138, 82, 42, 220));
+    dl->AddConvexPolyFilled(cover_r, 4, IM_COL32(118, 68, 34, 220));
+    // Left and right cream parchment pages
+    ImVec2 page_l[4] = {ImVec2(c.x - hw, c.y - hh), ImVec2(c.x, c.y - hh * 0.62f),
+                        ImVec2(c.x, c.y + hh * 0.92f), ImVec2(c.x - hw + 2 * scale, c.y + hh * 0.68f)};
+    ImVec2 page_r[4] = {ImVec2(c.x, c.y - hh * 0.62f), ImVec2(c.x + hw, c.y - hh),
+                        ImVec2(c.x + hw - 2 * scale, c.y + hh * 0.68f), ImVec2(c.x, c.y + hh * 0.92f)};
+    dl->AddConvexPolyFilled(page_l, 4, IM_COL32(248, 238, 212, 230));
+    dl->AddConvexPolyFilled(page_r, 4, IM_COL32(236, 224, 194, 230));
+    dl->AddPolyline(page_l, 4, IM_COL32(168, 128, 76, 180), ImDrawFlags_Closed, 1.2f * scale);
+    dl->AddPolyline(page_r, 4, IM_COL32(168, 128, 76, 180), ImDrawFlags_Closed, 1.2f * scale);
+    // Subtle story text lines on both pages
+    for (int i = 0; i < 3; i++) {
+        float y_off = (-0.28f + i * 0.28f) * hh;
+        dl->AddLine(ImVec2(c.x - hw * 0.78f, c.y + y_off - 3 * scale),
+                    ImVec2(c.x - hw * 0.18f, c.y + y_off + 2 * scale), IM_COL32(158, 134, 96, 125), 1.3f * scale);
+        dl->AddLine(ImVec2(c.x + hw * 0.18f, c.y + y_off + 2 * scale),
+                    ImVec2(c.x + hw * 0.78f, c.y + y_off - 3 * scale), IM_COL32(158, 134, 96, 125), 1.3f * scale);
+    }
+    // Center crease + iconic red ribbon bookmark below spine
+    dl->AddLine(ImVec2(c.x, c.y - hh * 0.62f), ImVec2(c.x, c.y + hh * 0.92f), IM_COL32(126, 94, 56, 185), 1.6f * scale);
+    ImVec2 rib[5] = {ImVec2(c.x - 3.5f * scale, c.y + hh * 0.75f), ImVec2(c.x + 3.5f * scale, c.y + hh * 0.75f),
+                     ImVec2(c.x + 3.5f * scale, c.y + hh + 12 * scale), ImVec2(c.x, c.y + hh + 8 * scale),
+                     ImVec2(c.x - 3.5f * scale, c.y + hh + 12 * scale)};
+    dl->AddTriangleFilled(rib[0], rib[1], rib[3], IM_COL32(226, 68, 58, 235));
+    dl->AddTriangleFilled(rib[0], rib[3], rib[4], IM_COL32(212, 54, 46, 235));
+    dl->AddTriangleFilled(rib[1], rib[2], rib[3], IM_COL32(198, 48, 40, 235));
+}
+
+static void draw_storybook_motif(ImDrawList *dl, ImVec2 o, float W, float H, float head_h, float foot_h,
+                                 float side_w, float gap_left, float gap_right, float tabs_bottom,
+                                 float pills_top, float pills_right, float scale) {
+    float body_y = o.y + head_h, body_h = H - head_h - foot_h;
+    // 1. Header bar: golden storybook trim line + floating golden stars strictly inside open gap between title & version
+    dl->PushClipRect(o, ImVec2(o.x + W, o.y + head_h), true);
+    dl->AddLine(ImVec2(o.x, o.y + head_h - 1.5f * scale), ImVec2(o.x + W, o.y + head_h - 1.5f * scale),
+                IM_COL32(246, 206, 92, 115), 2.0f * scale);
+    float gap_w = gap_right - gap_left;
+    if (gap_w >= 76 * scale) {
+        float gx = (gap_left + gap_right) * 0.5f;
+        dl->AddCircleFilled(ImVec2(gx, o.y + head_h * 0.5f), fminf(gap_w * 0.38f, head_h * 0.9f),
+                            IM_COL32(96, 226, 68, 16), 28);
+        draw_star_5(dl, ImVec2(gx, o.y + head_h * 0.44f), 8.0f * scale, 3.6f * scale,
+                    IM_COL32(255, 220, 88, 195), IM_COL32(170, 118, 28, 160), 1.0f * scale);
+        draw_star_5(dl, ImVec2(gx - 20 * scale, o.y + head_h * 0.58f), 5.2f * scale, 2.4f * scale,
+                    IM_COL32(255, 228, 118, 160), IM_COL32(170, 118, 28, 130), 0.9f * scale);
+        draw_star_5(dl, ImVec2(gx + 20 * scale, o.y + head_h * 0.56f), 5.2f * scale, 2.4f * scale,
+                    IM_COL32(255, 228, 118, 160), IM_COL32(170, 118, 28, 130), 0.9f * scale);
+    }
+    dl->PopClipRect();
+
+    // 2. Sidebar emblem: full open Mysterious Book + spotted egg when vertical gap permits; compact beside L/R otherwise
+    dl->PushClipRect(ImVec2(o.x, body_y), ImVec2(o.x + side_w, body_y + body_h), true);
+    float free_h = pills_top - tabs_bottom;
+    if (free_h >= 110 * scale) {
+        float cx = o.x + side_w * 0.5f, cy = tabs_bottom + free_h * 0.52f;
+        float k = fminf(1.0f, free_h / (132.0f * scale));
+        dl->AddCircleFilled(ImVec2(cx, cy - 4 * scale * k), 52 * scale * k, IM_COL32(96, 226, 68, 18), 32);
+        dl->AddCircleFilled(ImVec2(cx, cy - 8 * scale * k), 34 * scale * k, IM_COL32(255, 224, 108, 18), 28);
+        draw_open_storybook(dl, ImVec2(cx, cy + 14 * scale * k), 88 * scale * k, 32 * scale * k, scale * k);
+        draw_spotted_egg(dl, ImVec2(cx, cy - 12 * scale * k), 17.5f * scale * k, 22.5f * scale * k, -0.08f, 0.98f,
+                         2.0f * scale * k);
+        draw_star_5(dl, ImVec2(cx - 36 * scale * k, cy - 18 * scale * k), 7.5f * scale * k, 3.4f * scale * k,
+                    IM_COL32(255, 224, 88, 220), IM_COL32(168, 114, 24, 190), 1.1f * scale * k);
+        draw_star_5(dl, ImVec2(cx + 36 * scale * k, cy - 20 * scale * k), 7.0f * scale * k, 3.2f * scale * k,
+                    IM_COL32(255, 224, 88, 220), IM_COL32(168, 114, 24, 190), 1.1f * scale * k);
+        draw_star_5(dl, ImVec2(cx + 24 * scale * k, cy - 38 * scale * k), 4.8f * scale * k, 2.2f * scale * k,
+                    IM_COL32(255, 238, 148, 185), IM_COL32(168, 114, 24, 140), 0.9f * scale * k);
+    } else {
+        // Compact emblem cleanly positioned right of L/R pills, strictly below tabs_bottom
+        float avail_w = (o.x + side_w - 16 * scale) - (pills_right + 14 * scale);
+        float avail_h = (body_y + body_h - 10 * scale) - (tabs_bottom + 4 * scale);
+        if (avail_w >= 58 * scale && avail_h >= 40 * scale) {
+            float k = fminf(0.58f, fminf(avail_w / (108.0f * scale), avail_h / (78.0f * scale)));
+            float cx = pills_right + 14 * scale + avail_w * 0.56f;
+            float cy = (tabs_bottom + 4 * scale + body_y + body_h - 12 * scale) * 0.5f;
+            dl->AddCircleFilled(ImVec2(cx, cy), 44 * scale * k, IM_COL32(96, 226, 68, 18), 28);
+            draw_open_storybook(dl, ImVec2(cx, cy + 10 * scale * k), 84 * scale * k, 30 * scale * k, scale * k);
+            draw_spotted_egg(dl, ImVec2(cx, cy - 10 * scale * k), 16.5f * scale * k, 21.0f * scale * k, -0.08f, 0.98f,
+                             2.0f * scale * k);
+            draw_star_5(dl, ImVec2(cx - 32 * scale * k, cy - 14 * scale * k), 7.0f * scale * k, 3.2f * scale * k,
+                        IM_COL32(255, 224, 88, 215), IM_COL32(168, 114, 24, 180), 1.0f * scale * k);
+            draw_star_5(dl, ImVec2(cx + 32 * scale * k, cy - 16 * scale * k), 6.5f * scale * k, 3.0f * scale * k,
+                        IM_COL32(255, 224, 88, 215), IM_COL32(168, 114, 24, 180), 1.0f * scale * k);
+        }
+    }
+    dl->PopClipRect();
+}
+
 static void layout_menu(uint32_t w, uint32_t h, float scale) {
     using namespace mkw_theme;
     const RtGameProfile *gp = game_profile();
@@ -972,17 +1296,26 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
     float head_h = floorf(fs * 3.1f), foot_h = floorf(fs * 3.3f), side_w = floorf(fminf(W * 0.26f, 380 * scale));
     float body_y = o.y + head_h, body_h = H - head_h - foot_h;
 
-    // title bar: an accent bar, the game title, the page title, and the version on the right
+    // title bar: an accent mark (spotted egg on storybook theme), the game title, the page title, and the version
+    int cur_theme = menu_theme_kind();
     dl->AddRectFilled(o, ImVec2(o.x + W, o.y + head_h), kHeader, rounding, ImDrawFlags_RoundCornersTop);
     dl->AddLine(ImVec2(o.x, o.y + head_h - 0.5f), ImVec2(o.x + W, o.y + head_h - 0.5f), kDivider, 1.0f);
     float tfs = fs * 1.3f, ty = o.y + (head_h - tfs) * 0.5f;
-    dl->AddRectFilled(ImVec2(o.x + pad, o.y + head_h * 0.27f), ImVec2(o.x + pad + 6 * scale, o.y + head_h * 0.73f),
-                      kAccent, 3 * scale);
     float tx = o.x + pad + 20 * scale;
+    if (cur_theme == THEME_STORYBOOK) {
+        draw_spotted_egg(dl, ImVec2(o.x + pad + 11 * scale, o.y + head_h * 0.5f),
+                         head_h * 0.22f, head_h * 0.28f, -0.07f, 1.0f, 1.8f * scale);
+        tx = o.x + pad + 34 * scale;
+    } else {
+        dl->AddRectFilled(ImVec2(o.x + pad, o.y + head_h * 0.27f), ImVec2(o.x + pad + 6 * scale, o.y + head_h * 0.73f),
+                          kAccent, 3 * scale);
+    }
     const char *brand = gp->display_name;
     dl->AddText(font, tfs, ImVec2(tx, ty), kText, brand);
     tx += font->CalcTextSizeA(tfs, FLT_MAX, 0, brand).x + 14 * scale;
-    dl->AddText(font, fs, ImVec2(tx, o.y + (head_h - fs) * 0.5f + fs * 0.08f), kTextSoft, menu_text(UI_MENU_TITLE));
+    const char *page_title = menu_text(UI_MENU_TITLE);
+    dl->AddText(font, fs, ImVec2(tx, o.y + (head_h - fs) * 0.5f + fs * 0.08f), kTextSoft, page_title);
+    float title_right = tx + font->CalcTextSizeA(fs, FLT_MAX, 0, page_title).x + 16 * scale;
     char version[96], gbuf[24];
     const char *game_ver = (rt_game_display_version && rt_game_display_version[0]) ? rt_game_display_version : nullptr;
     if (!game_ver) {
@@ -994,19 +1327,27 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
     }
     snprintf(version, sizeof version, menu_text(UI_MENU_VERSION), rt_port_version, game_ver);
     float vw = font->CalcTextSizeA(fs * 0.85f, FLT_MAX, 0, version).x;
-    dl->AddText(font, fs * 0.85f, ImVec2(o.x + W - pad - vw, o.y + (head_h - fs * 0.85f) * 0.5f), kTextDim, version);
+    float ver_left = o.x + W - pad - vw;
+    dl->AddText(font, fs * 0.85f, ImVec2(ver_left, o.y + (head_h - fs * 0.85f) * 0.5f), kTextDim, version);
 
     // category list
     dl->AddRectFilled(ImVec2(o.x, body_y), ImVec2(o.x + side_w, body_y + body_h), kSidebar);
     dl->AddLine(ImVec2(o.x + side_w - 0.5f, body_y), ImVec2(o.x + side_w - 0.5f, body_y + body_h), kDivider, 1.0f);
-    if (menu_theme_kind() == THEME_TENNIS)
+    float ih = floorf(fs * 2.4f), ix = o.x + 14 * scale, iw = side_w - 28 * scale, iy = body_y + 18 * scale;
+    float ph = fs * 1.1f, py = body_y + body_h - ph - 20 * scale;
+    float pills_w = font->CalcTextSizeA(ph * 0.62f, FLT_MAX, 0, "L").x + ph * 0.9f + 8 * scale +
+                    font->CalcTextSizeA(ph * 0.62f, FLT_MAX, 0, "R").x + ph * 0.9f;
+    float tabs_bottom = iy + TAB_COUNT * (ih + 6 * scale);
+    if (cur_theme == THEME_STORYBOOK)
+        draw_storybook_motif(dl, o, W, H, head_h, foot_h, side_w, title_right, ver_left - 16 * scale,
+                             tabs_bottom, py - 8 * scale, ix + 12 * scale + pills_w, scale);
+    else if (cur_theme == THEME_TENNIS)
         draw_shadow_racket_motif(dl, o, W, H, head_h, foot_h, side_w, scale);
     int step = g_modal || binds_modal()                                                                  ? 0
              : ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) || ImGui::IsKeyPressed(ImGuiKey_E, false) ? 1
              : ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) || ImGui::IsKeyPressed(ImGuiKey_Q, false) ? -1
                                                                                                           : 0;
     if (step) g_tab_request = (g_tab + step + TAB_COUNT) % TAB_COUNT;
-    float ih = floorf(fs * 2.4f), ix = o.x + 14 * scale, iw = side_w - 28 * scale, iy = body_y + 18 * scale;
     for (int k = 0; k < TAB_COUNT; k++) {
         ImVec2 a(ix, iy + k * (ih + 6 * scale)), b(ix + iw, a.y + ih);
         ImGui::SetCursorScreenPos(a);
@@ -1025,7 +1366,7 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
         dl->AddText(ImVec2(a.x + 26 * scale, a.y + (ih - fs) * 0.5f), sel ? kAccentText : kText, menu_text(kTabNames[k]));
     }
     {
-        float ph = fs * 1.1f, py = body_y + body_h - ph - 20 * scale, px = ix + 12 * scale;
+        float px = ix + 12 * scale;
         px += hint_pill(dl, ImVec2(px, py), ph, "L") + 8 * scale;
         hint_pill(dl, ImVec2(px, py), ph, "R");
     }
@@ -1096,11 +1437,14 @@ static std::atomic<int> g_perf_save;     // F10 changed the mode: dkb.ini is wri
 static uint64_t g_perf_last_ns, g_perf_win_ns, g_perf_max_ns;
 static int g_perf_frames;
 static char g_perf_text[96];
-static char g_perf_fps_num[32];
+static char g_perf_fps_num[64];
+static char g_perf_fg_tag[64];
+static double g_perf_out_fps;
 static char g_perf_ms_num[32];
 static uint32_t g_dt_ring[1000];
 static int g_dt_count = 0;
 static int g_dt_head = 0;
+static uint64_t g_perf_fsrfg_prev, g_perf_xefg_prev;
 static char g_perf_1pct_num[32];
 static char g_perf_01pct_num[32];
 
@@ -1145,6 +1489,8 @@ static void perf_tick(uint64_t now, const MenuTarget *t) {
         if (m != g_perf_mode) {
             g_perf_last_ns = 0, g_perf_text[0] = 0;
             g_perf_fps_num[0] = 0;
+            g_perf_fg_tag[0] = 0;
+            g_perf_out_fps = 0.0;
             g_perf_1pct_num[0] = 0;
             g_perf_01pct_num[0] = 0;
             if (m == 2) perf_gpu_once(t);
@@ -1152,11 +1498,15 @@ static void perf_tick(uint64_t now, const MenuTarget *t) {
         }
         g_perf_mode = m;
     }
-    if (g_perf_mode != 1) return;
+    if (!g_perf_mode) return;
     uint64_t d = now - g_perf_last_ns;
     if (!g_perf_last_ns || d > 2000000000ull) {   // first frame, or a stall the window should not average in
         g_perf_win_ns = g_perf_max_ns = 0;
         g_perf_frames = 0;
+        (void)vk_dlssg_take_presented();
+        (void)vk_fg_take_generated();
+        g_perf_fsrfg_prev = vk_fsr_fg_generated_frames();
+        g_perf_xefg_prev = vk_xefg_generated_frames();
     } else {
         g_perf_win_ns += d;
         g_perf_frames++;
@@ -1170,9 +1520,58 @@ static void perf_tick(uint64_t now, const MenuTarget *t) {
         if (g_perf_win_ns >= 500000000ull) {
             double base_fps = (g_perf_frames * 1e9) / (double)g_perf_win_ns;
             double base_ms = ((double)g_perf_win_ns / (double)g_perf_frames) / 1e6;
+            uint32_t dlssg_pres = vk_dlssg_take_presented();
+            uint32_t of_gen = vk_fg_take_generated();
+            uint64_t fsrfg_now = vk_fsr_fg_generated_frames();
+            uint64_t fsrfg_gen = fsrfg_now >= g_perf_fsrfg_prev ? (fsrfg_now - g_perf_fsrfg_prev) : 0;
+            g_perf_fsrfg_prev = fsrfg_now;
+            uint64_t xefg_now = vk_xefg_generated_frames();
+            uint64_t xefg_gen = xefg_now >= g_perf_xefg_prev ? (xefg_now - g_perf_xefg_prev) : 0;
+            g_perf_xefg_prev = xefg_now;
+            uint32_t dlssg_cfg = vk_dlssg_frames();
+            uint32_t dlssg_run = vk_dlssg_running();
+            int of_m = vk_fg_active_multiplier();
+            double shown_fps = base_fps;
+            g_perf_fg_tag[0] = 0;
 
-            if (base_fps >= 100.0) snprintf(g_perf_fps_num, sizeof g_perf_fps_num, "%.0f FPS", base_fps);
-            else snprintf(g_perf_fps_num, sizeof g_perf_fps_num, "%.1f FPS", base_fps);
+            if (dlssg_cfg > 0) {
+                if (dlssg_pres > (uint32_t)g_perf_frames) {
+                    shown_fps = (dlssg_pres * 1e9) / (double)g_perf_win_ns;
+                    uint32_t mult = dlssg_run ? dlssg_run : (dlssg_cfg + 1);
+                    snprintf(g_perf_fg_tag, sizeof g_perf_fg_tag, "Base %.0f · DLSS FG %ux", base_fps, mult);
+                } else {
+                    snprintf(g_perf_fg_tag, sizeof g_perf_fg_tag, "Base %.0f · DLSS FG %s", base_fps,
+                             g_open.load(std::memory_order_relaxed) ? "paused" : "idle");
+                }
+            } else if (vk_fsr_fg_active()) {
+                if (fsrfg_gen > 0) {
+                    shown_fps = ((double)((uint64_t)g_perf_frames + fsrfg_gen) * 1e9) / (double)g_perf_win_ns;
+                    snprintf(g_perf_fg_tag, sizeof g_perf_fg_tag, "Base %.0f · FSR FG 2x", base_fps);
+                } else {
+                    snprintf(g_perf_fg_tag, sizeof g_perf_fg_tag, "Base %.0f · FSR FG idle", base_fps);
+                }
+            } else if (vk_xefg_active()) {
+                int xm = vk_xefg_active_multiplier();
+                if (xefg_gen > 0) {
+                    shown_fps = ((double)((uint64_t)g_perf_frames + xefg_gen) * 1e9) / (double)g_perf_win_ns;
+                    snprintf(g_perf_fg_tag, sizeof g_perf_fg_tag, "Base %.0f · XeSS-FG %dx", base_fps, xm > 1 ? xm : 2);
+                } else {
+                    snprintf(g_perf_fg_tag, sizeof g_perf_fg_tag, "Base %.0f · XeSS-FG idle", base_fps);
+                }
+            } else if (of_m > 1) {
+                if (of_gen > 0) {
+                    shown_fps = ((double)(g_perf_frames + (int)of_gen) * 1e9) / (double)g_perf_win_ns;
+                    snprintf(g_perf_fg_tag, sizeof g_perf_fg_tag, "Base %.0f · Optical Flow %dx", base_fps, of_m);
+                } else {
+                    snprintf(g_perf_fg_tag, sizeof g_perf_fg_tag, "Base %.0f · Optical Flow idle", base_fps);
+                }
+            }
+            g_perf_out_fps = shown_fps;
+
+            if (shown_fps >= 100.0 || g_perf_fg_tag[0])
+                snprintf(g_perf_fps_num, sizeof g_perf_fps_num, "%.0f FPS", shown_fps);
+            else
+                snprintf(g_perf_fps_num, sizeof g_perf_fps_num, "%.1f FPS", shown_fps);
             snprintf(g_perf_ms_num, sizeof g_perf_ms_num, "%.1f ms", base_ms);
             if (g_dt_count >= 10) {
                 uint32_t sorted_dt[1000];
@@ -1244,60 +1643,77 @@ static float perf_gb(float mb) { return mb < 0 ? -1 : mb / 1024; }
 static void perf_picture(const MenuTarget *t, const ImVec4 &c) {
     unsigned out[2], scene[2];
     res_sizes(out, scene);
-    char v[8][64];
+    char v[7][64];
     snprintf(v[0], sizeof v[0], menu_text(UI_MENU_OV_FMT_SIZE), t->width, t->height);
     snprintf(v[1], sizeof v[1], menu_text(UI_MENU_OV_FMT_SIZE), (unsigned)t->image_w, (unsigned)t->image_h);
     snprintf(v[2], sizeof v[2], menu_text(UI_MENU_OV_FMT_SCENE), scene[0], scene[1], scene[0] * 100.0 / out[0]);
-    if (!strcmp(cfg_value("NS2_UPSCALER"), "smrs")) {
-        int s = cfg_int("NS2_SHARPNESS");
-        const char *p = cfg_value("NS2_UPSCALER_PRESET");
-        const char *op = cfg_value("NS2_OPERATION_MODE");
-        bool is_hh = (op && !strcmp(op, "handheld"));
-        snprintf(v[3], sizeof v[3], "Nodix SMRS (%s, %s, %d%% Sharp)",
-                 is_hh ? "Handheld 1080p" : "Docked 1620p",
-                 p ? p : "Quality", s < 0 ? 0 : s > 100 ? 100 : s);
+    const char *u_now = cfg_value("NS2_UPSCALER");
+    const char *p_now = cfg_value("NS2_UPSCALER_PRESET");
+    uint32_t dg_now = vk_dlssg_frames();
+    int fsr_fg_now = vk_fsr_fg_active();
+    int xefg_now = vk_xefg_active();
+    int xefg_m = vk_xefg_active_multiplier();
+    int fgm_now = vk_fg_active_multiplier();
+    char fg_suf[32] = "";
+    if (dg_now > 0) snprintf(fg_suf, sizeof fg_suf, " + DLSS-G %ux", dg_now + 1);
+    else if (fsr_fg_now) snprintf(fg_suf, sizeof fg_suf, " + FSR FG 2x");
+    else if (xefg_now) snprintf(fg_suf, sizeof fg_suf, " + XeSS-FG %dx", xefg_m > 1 ? xefg_m : 2);
+    else if (fgm_now > 1) snprintf(fg_suf, sizeof fg_suf, " + OF %dx", fgm_now);
+    if (!strcmp(u_now, "dlss") && vk_dlss_available()) {
+        snprintf(v[3], sizeof v[3], "%sDLSS (%s)%s", *fg_suf ? "" : "NVIDIA ", p_now ? p_now : "quality", fg_suf);
+    } else if ((!strcmp(u_now, "fsr4") || !strcmp(u_now, "fsr3")) && vk_fsr4_available()) {
+        const char *fv = vk_fsr4_version_str();
+        snprintf(v[3], sizeof v[3], "%sFSR %s (%s)%s", *fg_suf ? "" : "AMD ", *fv ? fv : "4", p_now ? p_now : "quality", fg_suf);
+    } else if (!strcmp(u_now, "xess") && vk_xess_available()) {
+        const char *xv = vk_xess_version_str();
+        snprintf(v[3], sizeof v[3], "%sXeSS %s (%s)%s", *fg_suf ? "" : "Intel ", *xv ? xv : "2", p_now ? p_now : "quality", fg_suf);
     } else if (t->scaler == 2) {
         int s = cfg_int("NS2_SHARPNESS");
-        snprintf(v[3], sizeof v[3], menu_text(UI_MENU_OV_FMT_FSR), s < 0 ? 0 : s > 100 ? 100 : s);
+        s = s < 0 ? 0 : s > 100 ? 100 : s;
+        if (!strcmp(u_now, "nis")) snprintf(v[3], sizeof v[3], *fg_suf ? "NIS (%d%%)%s" : "NVIDIA NIS, sharpness %d%%", s, fg_suf);
+        else if (!strcmp(u_now, "mako")) snprintf(v[3], sizeof v[3], *fg_suf ? "MAKO (%d%%)%s" : "MAKO Scaler, sharpness %d%%", s, fg_suf);
+        else if (*fg_suf) snprintf(v[3], sizeof v[3], "FSR 1 (%d%%)%s", s, fg_suf);
+        else snprintf(v[3], sizeof v[3], menu_text(UI_MENU_OV_FMT_FSR), s);
     } else {
-        snprintf(v[3], sizeof v[3], "%s", menu_text(t->scaler ? UI_MENU_OV_SCALE_BILINEAR : UI_MENU_OV_SCALE_NONE));
+        if (dg_now > 0) snprintf(v[3], sizeof v[3], "Native + DLSS-G %ux", dg_now + 1);
+        else if (fsr_fg_now) snprintf(v[3], sizeof v[3], "Native + FSR FG 2x");
+        else if (xefg_now) snprintf(v[3], sizeof v[3], "Native + XeSS-FG %dx", xefg_m > 1 ? xefg_m : 2);
+        else if (fgm_now > 1) snprintf(v[3], sizeof v[3], "Optical Flow %dx", fgm_now);
+        else snprintf(v[3], sizeof v[3], "%s", menu_text(t->scaler ? UI_MENU_OV_SCALE_BILINEAR : UI_MENU_OV_SCALE_NONE));
     }
     const char *ref = cfg_value("NS2_REFLEX");
     const char *al = cfg_value("NS2_ANTILAG2");
-    const char *xl = cfg_value("NS2_XELL");
-    if (vk_gpu_is_nvidia()) {
-        snprintf(v[4], sizeof v[4], !strcmp(ref, "boost") ? "Reflex (On + Boost)" : !strcmp(ref, "on") ? "Reflex (On)" : "Off");
-    } else if (vk_has_amd_antilag()) {
-        snprintf(v[4], sizeof v[4], !strcmp(al, "on") ? "Anti-Lag 2 (On)" : "Off");
-    } else if (vk_gpu_is_intel()) {
-        snprintf(v[4], sizeof v[4], !strcmp(xl, "boost") ? "XeLL (On + Boost)" : !strcmp(xl, "on") ? "XeLL (On)" : "Off");
-    } else {
-        snprintf(v[4], sizeof v[4], !strcmp(ref, "boost") ? "Low Latency (Boost)" : !strcmp(ref, "on") ? "Low Latency (On)" : "Off");
+    bool fw = vk_framewarp_active() != 0;
+    const char *ll_base = "Off";
+    if (vk_dlssg_reflex()) {
+        ll_base = !strcmp(ref, "boost") ? "SL Reflex (Boost)" : "SL Reflex (On)";
+    } else if (vk_xell_active()) {
+        ll_base = "XeLL (On)";
+    } else if (vk_has_reflex() && strcmp(ref, "off") != 0) {
+        ll_base = !strcmp(ref, "boost") ? "Reflex (Boost)" : "Reflex (On)";
+    } else if (vk_has_amd_antilag() && !strcmp(al, "on")) {
+        ll_base = "Anti-Lag 2 (On)";
     }
-    int fg_mult = vk_fg_active_multiplier();
-    const char *fg_m = cfg_value("NS2_FG_MODE");
-    if (fg_mult > 1 && fg_m && strcmp(fg_m, "off") != 0) {
-        const char *gen = !strcmp(fg_m, "msm_fg") ? "Nodix Super Motion"
-                        : !strcmp(fg_m, "fsr3_fg") ? "FSR 3.1 FG"
-                        : !strcmp(fg_m, "xefg") ? "XeSS MFG" : "Super Motion";
-        snprintf(v[5], sizeof v[5], "%s (%dx Active)", gen, fg_mult);
+    if (fw) {
+        if (!strcmp(ll_base, "Off")) snprintf(v[4], sizeof v[4], "Frame Warp (Exp)");
+        else snprintf(v[4], sizeof v[4], "%s + Frame Warp", ll_base);
     } else {
-        snprintf(v[5], sizeof v[5], "Off");
+        snprintf(v[4], sizeof v[4], "%s", ll_base);
     }
     double hz = frame_step_limit_hz();
-    snprintf(v[6], sizeof v[6], "%s", menu_text(UI_MENU_OV_NONE));
-    if (hz > 0) snprintf(v[6], sizeof v[6], menu_text(UI_MENU_OV_FPS), hz);
+    snprintf(v[5], sizeof v[5], "%s", menu_text(UI_MENU_OV_NONE));
+    if (hz > 0) snprintf(v[5], sizeof v[5], menu_text(UI_MENU_OV_FPS), hz);
     const char *pm = present_name(gfx_window_present_mode());
-    snprintf(v[7], sizeof v[7], "%s", pm ? pm : menu_text(UI_MENU_OV_NONE));
-    static const char *const custom_labels[8] = {
-        "Window", "Output", "Scene", "Scaling", "Latency", "Frame Gen", "Limit", "Present"
+    snprintf(v[6], sizeof v[6], "%s", pm ? pm : menu_text(UI_MENU_OV_NONE));
+    static const char *const custom_labels[7] = {
+        "Window", "Output", "Scene", "Scaling", "Latency", "Limit", "Present"
     };
     if (!ImGui::BeginTable("##perfp", 2, ImGuiTableFlags_SizingFixedFit)) return;
     float vw = 0;
     for (auto &s : v) vw = fmaxf(vw, ImGui::CalcTextSize(s).x);
     ImGui::TableSetupColumn("##p0", ImGuiTableColumnFlags_WidthStretch);
     ImGui::TableSetupColumn("##p1", ImGuiTableColumnFlags_WidthFixed, vw);
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 7; i++) {
         ImGui::TableNextColumn();
         ImGui::TextColored(c, "%s", custom_labels[i]);
         ImGui::TableNextColumn();
@@ -1350,12 +1766,15 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
         perf_cell(UI_MENU_OV_GAME_GB, perf_gb(s.ram_game_mb));
         ImGui::TableNextColumn();   // the frame row: no label, the rate in its place
         char b[64];
-        snprintf(b, sizeof b, menu_text(UI_MENU_OV_FPS), s.fps);
-        ImGui::TextColored(fps_c, "%s", b);
+        float show_fps = (g_perf_fg_tag[0] && g_perf_out_fps > 1.0) ? (float)g_perf_out_fps : s.fps;
+        snprintf(b, sizeof b, menu_text(UI_MENU_OV_FPS), show_fps);
+        ImGui::TextColored(g_perf_fg_tag[0] ? ImVec4(0.45f, 0.94f, 0.42f, 1.0f) : fps_c, "%s", b);
         perf_cell(UI_MENU_OV_FRAME_MS, s.frame_ms_avg);
         perf_cell(UI_MENU_OV_MAX_MS, s.frame_ms_max);
         ImGui::EndTable();
     }
+    if (g_perf_fg_tag[0])
+        ImGui::TextColored(ImVec4(0.95f, 0.88f, 0.45f, 1.0f), "%s", g_perf_fg_tag);
     float top = s.frame_ms_max > 50 ? s.frame_ms_max : 50;
     // as wide as the panel the tables size; the plot does not count toward that width, so the panel can still shrink
     ImGuiWindow *win = ImGui::GetCurrentWindow();
@@ -1404,8 +1823,9 @@ static void perf_draw(const MenuTarget *t, float scale) {
     ImDrawList *dl = g_open.load(std::memory_order_relaxed) ? ImGui::GetBackgroundDrawList() : ImGui::GetForegroundDrawList();
     ImFont *font = ImGui::GetFont();
     float font_sz = 14.5f * scale, pad_x = 9.0f * scale, pad_y = 5.0f * scale, gap = 8.0f * scale;
-    const char *parts[4] = {g_perf_fps_num, g_perf_1pct_num, g_perf_01pct_num, g_perf_ms_num};
-    static const ImU32 cols[4] = {IM_COL32(255, 255, 255, 255), IM_COL32(210, 225, 245, 225), IM_COL32(180, 205, 235, 200),
+    const char *parts[5] = {g_perf_fps_num, g_perf_fg_tag, g_perf_1pct_num, g_perf_01pct_num, g_perf_ms_num};
+    static const ImU32 cols[5] = {IM_COL32(110, 240, 105, 255), IM_COL32(255, 224, 96, 255),
+                                  IM_COL32(210, 225, 245, 225), IM_COL32(180, 205, 235, 200),
                                   IM_COL32(160, 185, 215, 230)};
     float tw = 0;
     int n = 0;
@@ -1415,7 +1835,7 @@ static void perf_draw(const MenuTarget *t, float scale) {
     ImVec2 p_max(p_min.x + tw + pad_x * 2, p_min.y + font_sz + pad_y * 2);
     dl->AddRectFilled(p_min, p_max, IM_COL32(12, 16, 24, 210), 4.0f * scale);
     float x = p_min.x + pad_x;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         if (!parts[i][0]) continue;
         dl->AddText(font, font_sz, ImVec2(x, p_min.y + pad_y), cols[i], parts[i]);
         x += font->CalcTextSizeA(font_sz, FLT_MAX, -1.0f, parts[i]).x + gap;

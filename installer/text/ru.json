@@ -155,8 +155,8 @@
  "param.input.update": "обновление",
  "param.input.keys": "ключи",
 
- "launcher.title": "Установка TotK",
- "launcher.python_missing": "Файлы установки неполные: рядом с TotK-Setup.exe нет папки python. Распакуйте архив целиком заново и запустите TotK-Setup.exe из распакованной папки.",
+ "launcher.title": "Установка MTF ShadowRacket",
+ "launcher.python_missing": "Файлы установки неполные: рядом с MTF-Setup.exe нет папки python. Распакуйте архив целиком заново и запустите MTF-Setup.exe из распакованной папки.",
 
  "lang.ja": "Японский",
  "lang.en-US": "Английский (США)",

@@ -1,2 +1,3 @@
-/* The icon of the MTF setup helper executable: runtime/mtf.ico. Compiled with windres/llvm-windres -I runtime. */
+/* The icon of MTF-Setup.exe: runtime/mtf.ico, the icon of mtf.exe. tools/make_release.py compiles this file with
+   llvm-windres -I runtime and links it with launcher.c. */
 1 ICON "mtf.ico"

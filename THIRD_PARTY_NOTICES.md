@@ -107,3 +107,15 @@ folder's `licenses/` and in each component's own folder.
 | `totk_xlate` (NativeAOT linux-x64 build of `tools/xlate/`, linked with the folder's clang, lld and sysroot) | built by `tools/build_xlate.py --llvm --sysroot` | MIT | `bin/totk_xlate` |
 | AppImage type-2 runtime (static; includes libfuse and squashfuse), the AppImage's first part; appimagetool packs the folder and is not distributed | https://github.com/AppImage/type2-runtime | MIT; libfuse LGPL-2.1; squashfuse BSD-2-Clause | the AppImage header |
 | MacNativeGames shader variant list | as in the installer release row above | MIT | `data/shader_list.tsv` |
+
+## Distributed in Pure-Rust Releases (v0.3.0+, Windows & Linux AppImage)
+
+| Component | Source | License | Where in the release |
+|---|---|---|---|
+| AMD FidelityFX SDK 2.4.0 (`amd_fidelityfx_loader_vk.dll`, `amd_fidelityfx_upscaler_vk.dll`, `amd_fidelityfx_framegeneration_vk.dll`, headers) | https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK | MIT / AMD FidelityFX SDK License (`LICENSE-AMD-FSR-SDK.md`) | `bin/` (Windows), `bin/fsr4/` (Linux AppImage), `runtime/third_party/fidelityfx/` |
+| `ffx-vk-linux` (`libffx_vk_linux.so`, native Linux / Steam Deck FidelityFX bridge) | https://github.com/DuIslingr/ffx-vk-linux @ `e1d5a415ed78dd5db7c6d00258d06acccb424307` | MIT | `bin/fsr4/libffx_vk_linux.so` (Linux AppImage), `licenses/ffx-vk-linux-LICENSE.txt` |
+| Intel XeSS SDK 3.0.2 (`libxess.dll`, `libxess_fg.dll`, `libxell.dll`, headers) | https://github.com/intel/xess | Intel XeSS SDK License (`LICENSE-INTEL-XESS-SDK.txt`, `THIRD-PARTY-INTEL-XESS-SDK.txt`) | `bin/` (Windows), `runtime/third_party/xess/` |
+| NVIDIA Streamline SDK 2.14.16 (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlss.dll`, `nvngx_dlssg.dll`, headers) | https://github.com/NVIDIA-RTX/Streamline | MIT (Streamline framework) / NVIDIA DLSS SDK License (NGX binaries) | `bin/` (Windows), `runtime/third_party/streamline/` |
+| dav1d 1.5.1 (AV1 video decoder, static library) | https://code.videolan.org/videolan/dav1d | BSD-2-Clause | `runtime/deps/lib/libdav1d.a` |
+| FFmpeg 7.1 (LGPL minimal H.264 decoder + parser, Linux AppImage only) | https://ffmpeg.org/ | LGPL-2.1-or-later | `bin/libavcodec.so.61`, `bin/libavutil.so.59`, `licenses/ffmpeg-COPYING.LGPLv2.1.txt` |
+| Roboto Medium font | https://github.com/googlefonts/roboto-2 | Apache-2.0 | `bin/Roboto-Medium.ttf`, `bin/LICENSE-Roboto.txt` |

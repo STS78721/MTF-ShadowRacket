@@ -45,7 +45,10 @@
 #include "nvn_tex.h"
 #include "tex.h"
 #include "vk.h"
+#include "vk_dlss.h"
 #include "vk_exec.h"
+#include "vk_fsr4.h"
+#include "vk_xess.h"
 
 enum { W_FORMAT, W_REGION, W_BUFFER, W_OVERLAP, W_COPY, W_CLEAR, W_QUERY, W_COUNT };
 
@@ -79,7 +82,7 @@ static void note_gpu_write(VkExec *ex, uint64_t addr, uint64_t size) {
     Range *r = malloc(sizeof *r);
     if (!r) rt_fatal("vk: out of memory");
     *r = (Range){addr, size};
-    vk_mem_gpu_pending(addr, size);
+    vk_mem_gpu_pending_stage(addr, size);
     vk_completion_add(ex->fence, guest_written_cb, r);
 }
 
@@ -550,7 +553,7 @@ static void copy_buffer_image(VkExec *ex, const p_copy_b2t *p, int to_image) {
     }
     ex->recorded++;
     if (to_image) {
-        if (written) vk_texture_gpu_written(p->tex);
+        if (written) vk_texture_gpu_written_level(p->tex, s.level);
     } else {
         vk_mem_gpu_wrote(&m, size), note_gpu_write(ex, p->src, size);
     }
@@ -621,7 +624,7 @@ static int copy_decoded_astc(VkExec *ex, const p_copy_t2t *p) {
     VkImageCopy cp = {sub_layers(&s), sub_offset(&s), sub_layers(&d), sub_offset(&d), sub_extent(&s)};
     vkCmdCopyImage(ex->cb, si->image, VK_IMAGE_LAYOUT_GENERAL, di->image, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
     ex->recorded++;
-    vk_texture_gpu_written(p->dst);
+    vk_texture_gpu_written_level(p->dst, d.level);
     return 1;
 }
 
@@ -632,7 +635,15 @@ static void copy_t2t(VkExec *ex, const p_copy_t2t *p) {
     if (!sub_resolve(p->dst, &p->dv, p->has_dv, &p->dr, 1, 2, &d)) return;
     d.nz = s.nz;
     int same_size = s.w == d.w && s.h == d.h;
-    int same_format = s.img->format == d.img->format;
+    VkFormat sf = s.img->format, df = d.img->format;
+    TexVkFormat vf;
+    if (p->has_sv && p->sv.set_format && tex_vk_format(p->sv.format, &vf) && vf.vk == vf.ideal) sf = vf.vk;
+    if (p->has_dv && p->dv.set_format && tex_vk_format(p->dv.format, &vf) && vf.vk == vf.ideal) df = vf.vk;
+    int srgb_alias = (s.img->format == VK_FORMAT_R8G8B8A8_UNORM && d.img->format == VK_FORMAT_R8G8B8A8_SRGB) ||
+                     (s.img->format == VK_FORMAT_R8G8B8A8_SRGB && d.img->format == VK_FORMAT_R8G8B8A8_UNORM) ||
+                     (s.img->format == VK_FORMAT_B8G8R8A8_UNORM && d.img->format == VK_FORMAT_B8G8R8A8_SRGB) ||
+                     (s.img->format == VK_FORMAT_B8G8R8A8_SRGB && d.img->format == VK_FORMAT_B8G8R8A8_UNORM);
+    int same_format = s.img->format == d.img->format || (srgb_alias && sf == df);
     if (s.img->samples != d.img->samples && !(s.img->samples > 1 && d.img->samples == 1 && same_size && same_format)) {
         warn_once(W_COPY, "texture copy between %u and %u samples: skipped", s.img->samples, d.img->samples);
         return;
@@ -679,7 +690,7 @@ static void copy_t2t(VkExec *ex, const p_copy_t2t *p) {
                        linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
     ex->recorded++;
-    vk_texture_gpu_written(p->dst);
+    vk_texture_gpu_written_level(p->dst, d.level);
 }
 
 // ---- buffer to buffer
@@ -803,7 +814,7 @@ static void clear_tex(VkExec *ex, const p_clear_tex *p) {
         vkCmdBeginRendering(ex->cb, &ri);
         vkCmdEndRendering(ex->cb);
         ex->recorded += 2;
-        vk_texture_gpu_written(t);
+        vk_texture_gpu_written_level(t, s.level);
         return;
     }
     if (s.x || s.y || s.w != lw || s.h != lh || (p->mask & 0xf) != 0xf || reformat || partial_3d) {
@@ -835,7 +846,41 @@ static void clear_tex(VkExec *ex, const p_clear_tex *p) {
             vk_exec_mark_depth_cleared(img, rng.baseArrayLayer, rng.layerCount);
     }
     ex->recorded++;
-    vk_texture_gpu_written(t);
+    vk_texture_gpu_written_level(t, s.level);
+}
+
+static void eval_dlss(VkExec *ex, const p_eval_dlss *p) {
+    if (!p || !p->in_color || !p->out_color) return;
+    vk_exec_pass_end(ex);
+    int ran = 0;
+    if (vk_fsr4_wanted()) {
+        ran = vk_fsr4_eval_nvn2(ex->cb, p, ex->fence);
+        if (ran && vk_dlssg_frames() > 0) vk_dlss_tag_fg_nvn2(ex->cb, p, ex->fence);
+    } else if (vk_xess_wanted()) {
+        ran = vk_xess_eval_nvn2(ex->cb, p, ex->fence);
+        if (ran && vk_dlssg_frames() > 0) vk_dlss_tag_fg_nvn2(ex->cb, p, ex->fence);
+    } else {
+        ran = vk_dlss_eval_nvn2(ex->cb, p, ex->fence);
+    }
+    if (ran) {
+        ex->dirty = VK_EXEC_DIRTY_ALL;
+        ex->recorded++;
+        return;
+    }
+    // Fallback when temporal upscaler is unavailable: filtered color copy/blit.
+    p_copy_t2t cp = {0};
+    cp.src = p->in_color;
+    cp.dst = p->out_color;
+    cp.sv = p->in_v; cp.has_sv = p->has_in_v;
+    cp.dv = p->out_v; cp.has_dv = p->has_out_v;
+    int sw = p->in_w ? (int)p->in_w : (int)p->in_color->d.width;
+    int sh = p->in_h ? (int)p->in_h : (int)p->in_color->d.height;
+    int dw = p->out_w ? (int)p->out_w : (int)p->out_color->d.width;
+    int dh = p->out_h ? (int)p->out_h : (int)p->out_color->d.height;
+    cp.sr = (NVNcopyRegion){(int)p->in_x, (int)p->in_y, 0, sw, sh, 1};
+    cp.dr = (NVNcopyRegion){(int)p->out_x, (int)p->out_y, 0, dw, dh, 1};
+    cp.flags = NVN_COPY_FLAGS_LINEAR_FILTER_BIT;
+    copy_t2t(ex, &cp);
 }
 
 void vk_exec_op_xfer(VkExec *ex, uint32_t op, const void *payload) {
@@ -844,6 +889,7 @@ void vk_exec_op_xfer(VkExec *ex, uint32_t op, const void *payload) {
     case OP_COPY_B2T: copy_buffer_image(ex, payload, 1); break;
     case OP_COPY_T2B: copy_buffer_image(ex, payload, 0); break;   // p_copy_b2t: src holds the destination address
     case OP_COPY_T2T: copy_t2t(ex, payload); break;
+    case OP_EVAL_DLSS: eval_dlss(ex, payload); break;
     case OP_CLEAR_TEX: clear_tex(ex, payload); break;
     case OP_SIGNAL_EVENT: signal_event(ex, payload); break;
     case OP_REPORT_COUNTER: report_counter(ex, payload); break;

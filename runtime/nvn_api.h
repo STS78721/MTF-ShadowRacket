@@ -59,6 +59,14 @@ int nvn_window_origin_upper(void);                         // 1 after SetWindowO
 int nvn_viewport_y_negate(void);                           // 1 when viewport 0 swizzle Y is NEGATIVE_Y
 void nvn_set_viewport_y_negate(int v);                     // SetViewportSwizzles updates viewport 0
 void nvn_guest_written(uint64_t addr, uint64_t size);      // the host or the game wrote pool storage: back end re-reads
+NVNdevice *nvn_default_device(void);                       // most recently initialized NVNdevice (for NVX compatibility procs)
+int nvn_pool_init_host(pool_t *o, void *mem, uint64_t size, uint32_t flags);
+void nvn_pool_fini_host(pool_t *o);
+int nvn_tex_init_host(tex_t *o, const tex_builder_t *s);
+int codec_native_image_query(uint32_t handle, uint32_t *w, uint32_t *h, uint8_t **guest_buf, size_t *guest_size);
+void codec_native_image_attach(uint32_t handle, uint8_t *mem, size_t size, uint32_t w, uint32_t h, uint32_t stride,
+                               int format);
+void codec_native_image_detach(uint32_t handle, const uint8_t *mem);
 // TOTK_TRACE=perf: MemoryPoolFlushMappedRange [0] and BufferFlushMappedRange [1] calls [0] and bytes [1] by the pool's
 // CPU class (0 CPU_CACHED, 1 CPU_UNCACHED, 2 other) since the previous call.
 void nvn_flush_stats(uint64_t out[2][3][2]);
@@ -99,6 +107,7 @@ typedef struct { int32_t bits, pad; } p_barrier;           // OP_BARRIER: NVNbar
 // OP_WAIT_SYNC retains the source until submit preparation, as the SDK's control record does. The caller keeps
 // the sync alive through each submit; the backend never dereferences it after preparation returns.
 typedef struct { const sync_t *sync; } p_wait_sync;
+typedef struct { sync_t *sync; } p_fence_sync;
 typedef struct { uint64_t target; } p_jump;                // OP_JUMP / OP_CALL: next record / called recording
 // OP_DRAW_IDX_IND: DrawElementsIndirect; ind = GPU address of {count, instances, first index, base vertex, base
 // instance} (VkDrawIndexedIndirectCommand's layout), read by the GPU when the draw runs
@@ -125,6 +134,7 @@ int nvn_handle_live(uint64_t handle);                      // 1 while the handle
                                                            // not added again)
 uint64_t nvn_handle_bytes(uint64_t handle);                // bytes of the copy, OP_BEGIN to OP_END; 0 if not live
 uint64_t nvn_submit_count(void);                           // QueueSubmitCommands calls so far
+void nvn_submit_fence_syncs(const uint64_t *handles, int n, uint64_t fence);
 const char *nvn_op_name(uint32_t op);                      // "DRAW_IDX", ...; "?" past OP_COUNT_
 // MemoryPoolInvalidateMappedRange: the CPU is about to read pool storage the GPU wrote. Weak no-op in nvn_ext.c; a back
 // end that renders into host-side copies defines it and writes them back.
@@ -132,8 +142,26 @@ void nvn_pool_invalidate(const pool_t *p, uint64_t off, uint64_t size);
 // MemoryPoolFlushMappedRange: the CPU wrote [mem + off, mem + off + size). Weak no-op in nvn_ext.c; a back end that keeps
 // device-side copies of pool memory (vk_memory.c's VRAM mirror) defines it and copies the range again.
 void nvn_pool_flushed(const pool_t *p, uint64_t off, uint64_t size);
-// Records a linear-filtered texture copy/blit for NVN2 passthrough paths (e.g. bare-bones nvnCommandBufferEvaluateDlss).
+// OP_EVAL_DLSS: Switch 2 NVN2 nvnCommandBufferEvaluateDlss -> native NVIDIA Streamline DLSS (with blit fallback).
+typedef struct p_eval_dlss_s {
+    const tex_t *in_color, *out_color, *depth, *mv, *exposure, *bias;
+    view_t in_v, out_v;
+    uint8_t has_in_v, has_out_v, history_reset, pad;
+    uint32_t in_x, in_y, in_w, in_h;
+    uint32_t out_x, out_y, out_w, out_h;
+    uint32_t flags;
+    float jitter_x, jitter_y, mv_scale_x, mv_scale_y, pre_exposure;
+} p_eval_dlss;
+// Records a linear-filtered texture copy/blit for NVN2 passthrough paths.
 void nvn_cmd_copy_tex_blit(NVNcommandBuffer *cmd, const NVNtexture *src, const NVNtextureView *sv,
                            int sx, int sy, int sw, int sh,
                            const NVNtexture *dst, const NVNtextureView *dv,
                            int dx, int dy, int dw, int dh);
+// Records OP_EVAL_DLSS (engine-native HDR color + depth + motion vectors + jitter -> Streamline DLSS or blit fallback).
+void nvn_cmd_eval_dlss(NVNcommandBuffer *cmd, const NVNtexture *in_color, const NVNtextureView *in_v,
+                       const NVNtexture *out_color, const NVNtextureView *out_v,
+                       const NVNtexture *depth, const NVNtexture *mv,
+                       const NVNtexture *exposure, const NVNtexture *bias,
+                       uint32_t in_x, uint32_t in_y, uint32_t in_w, uint32_t in_h,
+                       uint32_t out_x, uint32_t out_y, uint32_t out_w, uint32_t out_h,
+                       uint32_t flags, float jx, float jy, float mvx, float mvy, float pre_exp, uint8_t reset);

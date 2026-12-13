@@ -4,12 +4,17 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "cfg.h"
+#include "game_profile.h"
 #include "gfx.h"
 #include "host.h"
 #include "nvn_api.h"
 #include "nvn_mode_trace.h"
 #include "nvn_obj.h"
 #include "platform/platform.h"
+#include "vk_dlss.h"
+#include "vk_fsr4.h"
+#include "vk_xess.h"
 
 // ---- Queues. The host has one queue model: a queue's primary queue and its ray-tracing memory change nothing.
 // void nvnQueueBuilderSetPrimaryQueue(NVNqueueBuilder *b, NVNqueue *primary)
@@ -255,7 +260,7 @@ typedef struct {
     uint64_t size;
     uint32_t tex_ids[32];
 } dlss_builder_t;
-typedef struct { const void *key; uint32_t out_w, out_h; } dlss_net_t;
+typedef struct { const void *key; uint32_t out_w, out_h, flags; } dlss_net_t;
 typedef struct {
     const void *key;
     dlss_texref_t in_color, out_color, motion_vecs, depth, exposure, bias_mask;
@@ -335,18 +340,26 @@ NVN_API(nvnDlssNetworkBuilderSetOutputResolution) {
     dlss_builder_t *b = dlss_builder_of(arg_p(c, 0), 0);
     uint32_t in_w = (uint32_t)arg_x(c, 1);
     uint32_t in_h = (uint32_t)arg_x(c, 2);
-    uint32_t cw = 0, ch = 0;
-    ff_get_target_resolutions(&cw, &ch, NULL, NULL);
+    const RtGameProfile *gp = game_profile();
+    int use_ff = (gp && gp->short_name && !strcmp(gp->short_name, "ff"));
+    uint32_t cw = in_w, ch = in_h;
+    if (use_ff) {
+        uint32_t tw = 0, th = 0;
+        ff_get_target_resolutions(&tw, &th, NULL, NULL);
+        if (tw > 0 && th > 0) cw = tw, ch = th;
+    }
     if (b) {
-        b->out_w = (cw > 0) ? cw : in_w;
-        b->out_h = (ch > 0) ? ch : in_h;
+        b->out_w = cw;
+        b->out_h = ch;
     }
     rt_log("dlss: SetOutputResolution %ux%u -> %ux%u (lr=%#llx)", in_w, in_h, b ? b->out_w : 0, b ? b->out_h : 0, (unsigned long long)c->x[30]);
 }
 NVN_API(nvnDlssNetworkBuilderGetOutputResolution) {
     dlss_builder_t *b = dlss_builder_of(arg_p(c, 0), 0);
-    uint32_t cw = 0, ch = 0;
-    ff_get_target_resolutions(&cw, &ch, NULL, NULL);
+    const RtGameProfile *gp = game_profile();
+    int use_ff = (gp && gp->short_name && !strcmp(gp->short_name, "ff"));
+    uint32_t cw = 1920u, ch = 1080u;
+    if (use_ff) ff_get_target_resolutions(&cw, &ch, NULL, NULL);
     uint32_t w = (b && b->out_w) ? b->out_w : cw;
     uint32_t h = (b && b->out_h) ? b->out_h : ch;
     dlss_write_u32(c, 1, w);
@@ -358,18 +371,51 @@ NVN_API(nvnDlssNetworkBuilderSetPreset) { dlss_builder_t *b = dlss_builder_of(ar
 NVN_API(nvnDlssNetworkBuilderGetPreset) { dlss_builder_t *b = dlss_builder_of(arg_p(c, 0), 0); ret_x(c, b ? b->preset : 0); }
 NVN_API(nvnDlssNetworkBuilderGetOptimalSettings) {
     dlss_builder_t *b = dlss_builder_of(arg_p(c, 0), 0);
-    uint32_t cw = 0, ch = 0, sw = 0, sh = 0;
-    ff_get_target_resolutions(&cw, &ch, &sw, &sh);
-    uint32_t w = (sw > 0) ? sw : ((b && b->out_w) ? b->out_w : 1920u);
-    uint32_t h = (sh > 0) ? sh : ((b && b->out_h) ? b->out_h : 1080u);
-    rt_log("dlss: GetOptimalSettings out=%ux%u optimal_scene=%ux%u method=%u preset=%u (lr=%#llx)",
-           b ? b->out_w : cw, b ? b->out_h : ch, w, h, b ? b->method : 0, b ? b->preset : 0, (unsigned long long)c->x[30]);
+    const RtGameProfile *gp = game_profile();
+    int use_ff = (gp && gp->short_name && !strcmp(gp->short_name, "ff"));
+    uint32_t cw = (b && b->out_w) ? b->out_w : 1920u;
+    uint32_t ch = (b && b->out_h) ? b->out_h : 1080u;
+    uint32_t w = cw, h = ch;
+    uint32_t min_w = w, min_h = h, max_w = cw, max_h = ch;
+    if (use_ff) {
+        uint32_t sw = 0, sh = 0;
+        ff_get_target_resolutions(&cw, &ch, &sw, &sh);
+        if (sw > 0 && sh > 0) w = sw, h = sh, min_w = sw, min_h = sh;
+    } else if (vk_dlss_wanted() || vk_fsr4_wanted() || vk_xess_wanted()) {
+        // Report realistic Switch 2 / PC scaling bounds so UE5's FDLSSUpscaler accepts 33%..100% ScreenPercentage
+        // and routes its 3D scene color + reverse-Z depth + motion vectors + jitter through nvnCommandBufferEvaluateDlss
+        // for NVIDIA DLSS, AMD FSR 4.1.2, AMD FSR 3.1, and Intel XeSS 2!
+        const char *up = cfg_value("NS2_UPSCALER");
+        int temporal_sr = up && (!strcmp(up, "dlss") || !strcmp(up, "fsr4") || !strcmp(up, "fsr3") || !strcmp(up, "xess"));
+        uint32_t pct = temporal_sr ? 67u : 100u;
+        if (b && b->method == 1) pct = 100u;      // Native AA / DLAA
+        else if (b && b->method == 2) pct = 33u;  // Ultra Performance
+        else if (temporal_sr) {
+            const char *pre = cfg_value("NS2_UPSCALER_PRESET");
+            if (pre && !strcmp(pre, "native")) pct = 100u;
+            else if (pre && !strcmp(pre, "ultra_quality")) pct = 77u;
+            else if (pre && !strcmp(pre, "balanced")) pct = 58u;
+            else if (pre && !strcmp(pre, "performance")) pct = 50u;
+            else if (pre && !strcmp(pre, "ultra_performance")) pct = 33u;
+        }
+        w = (cw * pct / 100u) & ~1u;
+        h = (ch * pct / 100u) & ~1u;
+        if (w < 64u) w = 64u;
+        if (h < 64u) h = 64u;
+        min_w = (cw * 33u / 100u) & ~1u;
+        min_h = (ch * 33u / 100u) & ~1u;
+        if (min_w < 64u) min_w = 64u;
+        if (min_h < 64u) min_h = 64u;
+    }
+    rt_log("dlss: GetOptimalSettings out=%ux%u optimal=%ux%u min=%ux%u max=%ux%u method=%u preset=%u (lr=%#llx)",
+           b ? b->out_w : cw, b ? b->out_h : ch, w, h, min_w, min_h, max_w, max_h,
+           b ? b->method : 0, b ? b->preset : 0, (unsigned long long)c->x[30]);
     dlss_write_u32(c, 1, w);
     dlss_write_u32(c, 2, h);
-    dlss_write_u32(c, 3, w);
-    dlss_write_u32(c, 4, h);
-    dlss_write_u32(c, 5, w);
-    dlss_write_u32(c, 6, h);
+    dlss_write_u32(c, 3, min_w);
+    dlss_write_u32(c, 4, min_h);
+    dlss_write_u32(c, 5, max_w);
+    dlss_write_u32(c, 6, max_h);
     ret_x(c, 1);
 }
 NVN_API(nvnDlssNetworkBuilderGetStorageSize) { (void)c; ret_x(c, 4096ull); }
@@ -408,7 +454,10 @@ NVN_API(nvnDlssNetworkBuilderGetMaxEvaluationEntries) {
 NVN_API(nvnDlssNetworkInitialize) {
     dlss_net_t *n = dlss_net_of(arg_p(c, 0), 1);
     dlss_builder_t *b = dlss_builder_of(arg_p(c, 1), 0);
-    if (n && b) { n->out_w = b->out_w; n->out_h = b->out_h; }
+    if (n && b) { n->out_w = b->out_w; n->out_h = b->out_h; n->flags = b->flags; }
+    rt_log("dlss: NetworkInitialize net=%p out=%ux%u method=%u preset=%u flags=%#x",
+           arg_p(c, 0), n ? n->out_w : 0, n ? n->out_h : 0,
+           b ? b->method : 0, b ? b->preset : 0, b ? b->flags : 0);
     ret_x(c, 1);
 }
 NVN_API(nvnDlssNetworkFinalize) { dlss_net_of(arg_p(c, 0), -1); }
@@ -482,14 +531,20 @@ NVN_API(nvnCommandBufferEvaluateDlss) {
     static int logged = 0;
     if (!logged) {
         logged = 1;
-        rt_log("dlss: EvaluateDlss in=(%d,%d %dx%d) out=(%d,%d %dx%d)",
+        rt_log("dlss: EvaluateDlss in=(%d,%d %dx%d) out=(%d,%d %dx%d) depth=%p mv=%p exp=%p bias=%p jit=(%.4f,%.4f) mvs=(%.3f,%.3f) rst=%u",
                (int)p->in_color_x, (int)p->in_color_y, (int)p->in_w, (int)p->in_h,
-               (int)p->out_x, (int)p->out_y, n ? (int)n->out_w : 0, n ? (int)n->out_h : 0);
+               (int)p->out_x, (int)p->out_y, n ? (int)n->out_w : 0, n ? (int)n->out_h : 0,
+               p->depth.tex, p->motion_vecs.tex, p->exposure.tex, p->bias_mask.tex,
+               p->jitter_x, p->jitter_y, p->mv_scale_x, p->mv_scale_y, (unsigned)p->history_reset);
     }
-    nvn_cmd_copy_tex_blit(cmd, p->in_color.tex, p->in_color.view,
-                          (int)p->in_color_x, (int)p->in_color_y, (int)p->in_w, (int)p->in_h,
-                          p->out_color.tex, p->out_color.view,
-                          (int)p->out_x, (int)p->out_y, n ? (int)n->out_w : 0, n ? (int)n->out_h : 0);
+    nvn_cmd_eval_dlss(cmd, p->in_color.tex, p->in_color.view,
+                      p->out_color.tex, p->out_color.view,
+                      p->depth.tex, p->motion_vecs.tex,
+                      p->exposure.tex, p->bias_mask.tex,
+                      p->in_color_x, p->in_color_y, p->in_w, p->in_h,
+                      p->out_x, p->out_y, n ? n->out_w : 0, n ? n->out_h : 0,
+                      n ? n->flags : 0, p->jitter_x, p->jitter_y,
+                      p->mv_scale_x, p->mv_scale_y, p->pre_exposure, p->history_reset);
 }
 NVN2_NOT_RECORDED(nvnCommandBufferInsertDebugMarkerCompute)
 NVN2_NOT_RECORDED(nvnCommandBufferInsertDebugMarkerGraphics)

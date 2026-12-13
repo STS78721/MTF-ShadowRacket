@@ -99,7 +99,8 @@ const char *ov_language(void) {
     static const char *const codes[] = {"ja", "en-US", "fr", "de", "it", "es", "ko", "nl", "pt", "ru",
                                         "en-GB", "fr-CA", "es-419", "zh-Hans", "zh-Hant", "pt-BR"};
     const char *code = cfg_get("TOTK_LANG");   // no fixed default: TOTK_LOCALE or the Windows user locale decides when unset
-    if (code && *code) {
+    if (code && *code && strcasecmp(code, "auto") != 0) {
+        if (!strcmp(code, "pt") && game_profile_has(GAME_QUIRK_PT_BR)) return "pt-BR";
         if (!strcmp(code, "ru") && game_profile_has(GAME_QUIRK_NO_RU)) {
             static int logged;
             if (!logged) { logged = 1; rt_log("oe: language 'ru' is unsupported by this title; falling back to 'en-US'"); }
@@ -129,6 +130,15 @@ const char *ov_language(void) {
 // LanguageCode GetDesiredLanguage(): char[8] in x0
 static void ov_desired_language(Cpu *c) {
     const char *code = ov_language();
+    static int logged;
+    if (!logged) {
+        logged = 1;
+        const char *cfg_lang = cfg_get("TOTK_LANG");
+        const char *cfg_loc = cfg_get("TOTK_LOCALE");
+        const char *sys_loc = plat_user_locale();
+        rt_log("oe: desired language '%s' (lang='%s', locale='%s', sys='%s')",
+               code, cfg_lang ? cfg_lang : "", cfg_loc ? cfg_loc : "", sys_loc ? sys_loc : "");
+    }
     uint64_t v = 0;
     memcpy(&v, code, strlen(code));
     ret_x(c, v);
@@ -159,15 +169,18 @@ static void ov_performance_mode(Cpu *c) { ret_x(c, ov_handheld() ? 0 : 1); }
 static void ov_get_default_display_resolution(Cpu *c) {
     int32_t *w = (int32_t *)arg_p(c, 0);
     int32_t *h = (int32_t *)arg_p(c, 1);
+    int32_t rw, rh;
     if (ov_handheld()) {
-        if (w) *w = (int32_t)game_profile()->handheld_w;
-        if (h) *h = (int32_t)game_profile()->handheld_h;
-        return;
+        rw = (int32_t)game_profile()->handheld_w;
+        rh = (int32_t)game_profile()->handheld_h;
+    } else {
+        unsigned want[2] = {0, 0};
+        res_display_size(want);
+        rw = (int32_t)(want[0] ? want[0] : game_profile()->docked_w);
+        rh = (int32_t)(want[1] ? want[1] : game_profile()->docked_h);
     }
-    unsigned want[2] = {0, 0};
-    res_display_size(want);
-    if (w) *w = (int32_t)(want[0] ? want[0] : game_profile()->docked_w);
-    if (h) *h = (int32_t)(want[1] ? want[1] : game_profile()->docked_h);
+    if (w) *w = rw;
+    if (h) *h = rh;
 }
 
 static void ov_display_resolution_change_event(Cpu *c) {
@@ -374,6 +387,11 @@ static void ov_aoc_list(Cpu *c) {
     if (n && !(out && plat_mem_readable((uintptr_t)out, n * sizeof *out))) n = 0;   // nothing written, nothing reported
     for (uint32_t i = 0; i < n; i++) out[i] = (int32_t)ids[i];
     ret_x(c, n);
+}
+static void ov_aoc_list_changed_event(Cpu *c) {
+    uint64_t ev = arg_x(c, 0);
+    if (!ev) rt_fatal("nn::aoc::GetAddOnContentListChangedEvent: null event");
+    kern_bind_system_event(c, ev, 0);
 }
 static void ov_err_context(Cpu *c) { (void)c; rt_log("err: error contexts stay local"); }
 static void ov_pctl_initialize(Cpu *c) { (void)c; rt_log("pctl: no parental controls"); }
@@ -1157,11 +1175,129 @@ static void ov_sock_gai_str(Cpu *c) {
 }
 static void ov_sock_htonl(Cpu *c) { ret_x(c, __builtin_bswap32((uint32_t)arg_x(c, 0))); }
 static void ov_sock_htons(Cpu *c) { ret_x(c, __builtin_bswap16((uint16_t)arg_x(c, 0))); }
-static void ov_sock_eventfd(Cpu *c) { ret_x(c, 100); }
+typedef struct {
+    int used;
+    uint64_t val;
+} SockEventFd;
+#define SOCK_EFD_BASE 100
+#define SOCK_EFD_MAX 32
+static SockEventFd sock_efds[SOCK_EFD_MAX];
+static PlatMutex sock_efd_lock = PLAT_MUTEX_INIT;
+static PlatCond sock_efd_cv = PLAT_COND_INIT;
+
+static void ov_sock_eventfd(Cpu *c) {
+    uint64_t initval = arg_x(c, 0);
+    int fd = -1;
+    plat_mutex_lock(&sock_efd_lock);
+    for (int i = 0; i < SOCK_EFD_MAX; i++) {
+        if (!sock_efds[i].used) {
+            sock_efds[i].used = 1;
+            sock_efds[i].val = initval;
+            fd = SOCK_EFD_BASE + i;
+            break;
+        }
+    }
+    plat_mutex_unlock(&sock_efd_lock);
+    if (fd < 0) { sock_errno = 24; ret_x(c, (uint64_t)(int64_t)-1); return; }
+    ret_x(c, (uint64_t)fd);
+}
 static void ov_sock_eventfd_rw(Cpu *c) {
+    int fd = (int)arg_x(c, 0);
     uint64_t *out = arg_p(c, 1);
+    int idx = fd - SOCK_EFD_BASE;
+    if (idx >= 0 && idx < SOCK_EFD_MAX) {
+        plat_mutex_lock(&sock_efd_lock);
+        uint64_t v = sock_efds[idx].used ? sock_efds[idx].val : 0;
+        if (v > 0) {
+            sock_efds[idx].val = 0;
+            plat_mutex_unlock(&sock_efd_lock);
+            if (out) *out = v;
+            ret_x(c, 0);
+            return;
+        }
+        plat_mutex_unlock(&sock_efd_lock);
+        sock_errno = 11;   // EAGAIN
+        ret_x(c, (uint64_t)(int64_t)-1);
+        return;
+    }
     if (out) *out = 1;
     ret_x(c, 0);
+}
+static void ov_sock_eventfd_write(Cpu *c) {
+    int fd = (int)arg_x(c, 0);
+    uint64_t v = arg_x(c, 1);
+    int idx = fd - SOCK_EFD_BASE;
+    if (idx >= 0 && idx < SOCK_EFD_MAX) {
+        plat_mutex_lock(&sock_efd_lock);
+        if (sock_efds[idx].used) {
+            sock_efds[idx].val += v ? v : 1;
+            plat_cond_broadcast(&sock_efd_cv);
+        }
+        plat_mutex_unlock(&sock_efd_lock);
+    }
+    ret_x(c, 0);
+}
+static void ov_sock_close(Cpu *c) {
+    int fd = (int)arg_x(c, 0);
+    int idx = fd - SOCK_EFD_BASE;
+    if (idx >= 0 && idx < SOCK_EFD_MAX) {
+        plat_mutex_lock(&sock_efd_lock);
+        sock_efds[idx].used = 0;
+        sock_efds[idx].val = 0;
+        plat_cond_broadcast(&sock_efd_cv);
+        plat_mutex_unlock(&sock_efd_lock);
+    }
+    ret_x(c, 0);
+}
+typedef struct { int32_t fd; int16_t events; int16_t revents; } SockPollFd;
+static int sock_poll_check(SockPollFd *fds, uint64_t nfds, int *has_efd) {
+    int ready = 0;
+    *has_efd = 0;
+    if (!fds || !nfds) return 0;
+    for (uint64_t i = 0; i < nfds; i++) {
+        fds[i].revents = 0;
+        int idx = fds[i].fd - SOCK_EFD_BASE;
+        if (idx >= 0 && idx < SOCK_EFD_MAX && sock_efds[idx].used) {
+            *has_efd = 1;
+            if ((fds[i].events & 0x0001) && sock_efds[idx].val > 0) {
+                fds[i].revents = 0x0001;   // POLLIN
+                ready++;
+            }
+        }
+    }
+    return ready;
+}
+static void ov_sock_poll(Cpu *c) {
+    SockPollFd *fds = arg_p(c, 0);
+    uint64_t nfds = arg_x(c, 1);
+    int32_t timeout_ms = (int32_t)arg_x(c, 2);
+    if (nfds > 1024) nfds = 1024;
+    plat_mutex_lock(&sock_efd_lock);
+    int has_efd = 0;
+    int ready = sock_poll_check(fds, nfds, &has_efd);
+    if (ready > 0 || timeout_ms == 0) {
+        plat_mutex_unlock(&sock_efd_lock);
+        ret_x(c, (uint64_t)ready);
+        return;
+    }
+    plat_mutex_unlock(&sock_efd_lock);
+    int away = kern_core_away();
+    uint64_t ms = timeout_ms < 0 ? (has_efd ? 100u : 50u) : (uint64_t)timeout_ms;
+    if (ms > 1000u) ms = 1000u;
+    uint64_t deadline = kern_now_ns() + ms * 1000000ull;
+    plat_mutex_lock(&sock_efd_lock);
+    for (;;) {
+        ready = sock_poll_check(fds, nfds, &has_efd);
+        if (ready > 0) break;
+        uint64_t now = kern_now_ns();
+        if (now >= deadline) break;
+        uint32_t rem = (uint32_t)((deadline - now + 999999ull) / 1000000ull);
+        if (!rem) rem = 1;
+        plat_cond_wait_ms(&sock_efd_cv, &sock_efd_lock, rem);
+    }
+    plat_mutex_unlock(&sock_efd_lock);
+    kern_core_back(&away);
+    ret_x(c, (uint64_t)ready);
 }
 
 // ==== registration
@@ -1170,6 +1306,15 @@ static void ov_sock_eventfd_rw(Cpu *c) {
 // ignores anything above 2. The host is a docked console with the most to give, so the highest value. Unverified
 // against hardware: what the three levels mean is not known.
 static void ov_graphics_scale(Cpu *c) {
+    if (game_profile_has(GAME_QUIRK_GRAPHICS_SCALE_ZERO)) {
+        if (!ov_handheld()) {
+            ret_x(c, 0);
+            return;
+        }
+        int pct = atoi(cfg_value("NS2_RENDER_SCALE"));
+        ret_x(c, (pct > 0 && pct <= 67) ? 2 : (pct > 0 && pct <= 80) ? 1 : 0);
+        return;
+    }
     if (!ov_handheld()) {
         ret_x(c, 2);
         return;
@@ -1251,6 +1396,8 @@ HOST_OVERRIDE("nndiagStartup", ov_diag_startup);
 HOST_OVERRIDE("_ZN2nn3aoc10InitializeEv", ov_aoc_initialize);
 HOST_OVERRIDE("_ZN2nn3aoc17CountAddOnContentEv", ov_aoc_count);
 HOST_OVERRIDE("_ZN2nn3aoc16ListAddOnContentEPiii", ov_aoc_list);
+HOST_OVERRIDE("_ZN2nn3aoc31GetAddOnContentListChangedEventEPNS_2os11SystemEventE", ov_aoc_list_changed_event);
+HOST_OVERRIDE("_ZN2nn3aoc37GetAddOnContentListChangedEventLegacyEPNS_2os11SystemEventE", ov_aoc_list_changed_event);
 HOST_OVERRIDE("_ZN2nn3err26InitializeContextWriterApiEv", ov_err_context);
 HOST_OVERRIDE("_ZN2nn4pctl10InitializeEv", ov_pctl_initialize);
 HOST_OVERRIDE("_ZN2nn4diag34InitializeApplicationAbortObserverEv", ov_abort_observer);
@@ -1331,10 +1478,15 @@ HOST_OVERRIDE("_ZN2nn6socket13IsInitializedEv", ov_ret_one);
 HOST_OVERRIDE("_ZN2nn6socket10SetSockOptEiNS0_5LevelENS0_6OptionEPKvj", ov_sock_fail);
 HOST_OVERRIDE("_ZN2nn6socket7EventFdEmNS0_12EventFdFlagsE", ov_sock_eventfd);
 HOST_OVERRIDE("_ZN2nn6socket11EventFdReadEiPm", ov_sock_eventfd_rw);
-HOST_OVERRIDE("_ZN2nn6socket12EventFdWriteEim", ov_ret_zero);
+HOST_OVERRIDE("_ZN2nn6socket12EventFdWriteEim", ov_sock_eventfd_write);
+HOST_OVERRIDE("_ZN2nn6socket4PollEP6pollfdmi", ov_sock_poll);
+HOST_OVERRIDE("_ZN2nn6socket4PollEPNS0_6PollFdEmi", ov_sock_poll);
+HOST_OVERRIDE("nnsocketEventFd", ov_sock_eventfd);
+HOST_OVERRIDE("nnsocketEventFdRead", ov_sock_eventfd_rw);
+HOST_OVERRIDE("nnsocketEventFdWrite", ov_sock_eventfd_write);
 HOST_OVERRIDE("nnsocketAccept", ov_sock_fail);
 HOST_OVERRIDE("nnsocketBind", ov_sock_fail);
-HOST_OVERRIDE("nnsocketClose", ov_ret_zero);
+HOST_OVERRIDE("nnsocketClose", ov_sock_close);
 HOST_OVERRIDE("nnsocketConnect", ov_sock_fail);
 HOST_OVERRIDE("nnsocketFcntl", ov_ret_zero);
 HOST_OVERRIDE("nnsocketFreeAddrInfo", ov_noop);
@@ -1350,7 +1502,7 @@ HOST_OVERRIDE("nnsocketInetHtons", ov_sock_htons);
 HOST_OVERRIDE("nnsocketInetNtohl", ov_sock_htonl);
 HOST_OVERRIDE("nnsocketInetNtohs", ov_sock_htons);
 HOST_OVERRIDE("nnsocketListen", ov_sock_fail);
-HOST_OVERRIDE("nnsocketPoll", ov_ret_zero);
+HOST_OVERRIDE("nnsocketPoll", ov_sock_poll);
 HOST_OVERRIDE("nnsocketRecv", ov_sock_fail);
 HOST_OVERRIDE("nnsocketRecvMsg", ov_sock_fail);
 HOST_OVERRIDE("nnsocketResolverGetOption", ov_ret_zero);
@@ -1427,6 +1579,7 @@ HOST_OVERRIDE("_ZN2nn2ro18RegisterModuleInfoEPNS0_16RegistrationInfoEPKvj", ov_r
 HOST_OVERRIDE("_ZN2nn2ro20UnregisterModuleInfoEPNS0_16RegistrationInfoE", ov_ret_zero);
 HOST_OVERRIDE("_ZN2nn2ro10LoadModuleEPNS0_6ModuleEPKvPvmi", ov_ro_load_module);
 HOST_OVERRIDE("_ZN2nn2ro10LoadModuleEPNS0_6ModuleEPKvPvmib", ov_ro_load_module);
+HOST_OVERRIDE("_ZN2nn2ro12UnloadModuleEPNS0_6ModuleE", ov_ret_zero);
 HOST_OVERRIDE("_ZN2nn2pl17RequestLoadNxFontEPvm", ov_noop);
 HOST_OVERRIDE("_ZN2nn5prepo10PlayReport4SendERKNS_7account3UidE", ov_report_send);
 HOST_OVERRIDE("_ZN2nn5prepo12AsyncContext18GetCompletionEventEPNS_2os11SystemEventE", ov_async_event);
@@ -1444,7 +1597,12 @@ static void ov_nsa_available(Cpu *c) {
     if (out) *out = 0;
     ret_x(c, 0);
 }
+static void ov_account_cancelled(Cpu *c) {
+    ret_x(c, (100u << 9) | 124u);   // nn::account::ResultCancelledByUser
+}
 HOST_OVERRIDE("_ZN2nn7account32IsNetworkServiceAccountAvailableEPbRKNS0_10UserHandleE", ov_nsa_available);
+HOST_OVERRIDE("_ZN2nn7account34IsUserRegistrationRequestPermittedEPb", ov_nsa_available);
+HOST_OVERRIDE("_ZN2nn7account15ShowUserCreatorEv", ov_account_cancelled);
 
 static void ov_account_async_ctor(Cpu *c) {
     uint64_t *ctx = arg_p(c, 0);
@@ -1839,9 +1997,14 @@ static void ov_app_error(Cpu *c) {
 HOST_OVERRIDE("_ZN2nn2oe17GetPseudoDeviceIdEPNS_4util4UuidE", ov_pseudo_device_id);
 HOST_OVERRIDE("_ZN2nn2oe17EnableCrashReportEv", ov_noop);
 HOST_OVERRIDE("_ZN2nn2oe18DisableCrashReportEv", ov_noop);
+HOST_OVERRIDE("_ZN2nn2oe16EnableScreenShotEv", ov_noop);
+HOST_OVERRIDE("_ZN2nn2oe17DisableScreenShotEv", ov_noop);
 HOST_OVERRIDE("_ZN2nn2oe24GetServerEnvironmentTypeEv", ov_ret_zero);
 HOST_OVERRIDE("_ZN2nn2oe40SendServerMaintenanceOverlayNotificationENS_4time9PosixTimeES2_", ov_noop);
 HOST_OVERRIDE("_ZN2nn3err20ShowApplicationErrorERKNS0_19ApplicationErrorArgE", ov_app_error);
+HOST_OVERRIDE("_ZN2nn3aoc8FinalizeEv", ov_noop);
+HOST_OVERRIDE("_ZN2nn3aoc16UpdateCachedListEv", ov_noop);
+HOST_OVERRIDE("_ZN2nn3aoc28CheckAddOnContentMountStatusEv", ov_noop);
 HOST_OVERRIDE("_ZN2nn3aoc25ShowAddOnContentLostErrorEPKii", ov_noop);
 HOST_OVERRIDE("_ZN2nn4pctl25TryBeginFreeCommunicationEb", ov_ret_one);
 HOST_OVERRIDE("_ZN2nn4pctl20EndFreeCommunicationEv", ov_noop);
@@ -1850,6 +2013,8 @@ HOST_OVERRIDE("_ZN2nn5album10InitializeEv", ov_ret_zero);
 HOST_OVERRIDE("_ZN2nn5album8FinalizeEv", ov_noop);
 HOST_OVERRIDE("_ZN2nn5album14SaveScreenshotEPKvmNS0_9ImageSizeENS0_17AlbumReportOptionE", ov_bcat_unavailable);
 HOST_OVERRIDE("_ZN2nn3nfp7UnmountERKNS0_12DeviceHandleE", ov_nfp_no_device);
+HOST_OVERRIDE("_ZN2nn3nfp5MountERKNS0_12DeviceHandleENS0_9ModelTypeE", ov_nfp_no_device);
+HOST_OVERRIDE("_ZN2nn3nfp13GetCommonInfoEPNS0_10CommonInfoERKNS0_12DeviceHandleE", ov_nfp_no_device);
 HOST_OVERRIDE("_ZN2nn7account29LoadCachedNintendoAccountInfoEPNS0_25CachedNintendoAccountInfoERKNS0_10UserHandleEPvm", ov_cached_account_info);
 
 // nn::time timezone rules & async network clock task

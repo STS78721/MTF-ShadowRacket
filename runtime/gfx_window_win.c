@@ -23,6 +23,7 @@
 #include "nvn_api.h"
 #include "ui/menu.h"
 #include "vk.h"
+#include "vk_dlss.h"
 #include "platform/platform.h"
 #include <vulkan/vulkan_win32.h>
 
@@ -307,7 +308,7 @@ static void window_main(void *arg) {
                                           GetSystemMetrics(SM_CYICON), LR_SHARED),
                       .hIconSm = LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
                                             GetSystemMetrics(SM_CYSMICON), LR_SHARED),
-                      .hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW), .lpszClassName = L"TotKRecompWindow"};
+                      .hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW), .lpszClassName = L"UniversalNS2Window"};
     RegisterClassExW(&wc);
     int cw, ch, ow, oh;
     cfg_window_size(&cw, &ch);
@@ -320,7 +321,7 @@ static void window_main(void *arg) {
     int background = g_background = cfg_get("TOTK_BACKGROUND_WINDOW") && atoi(cfg_get("TOTK_BACKGROUND_WINDOW"));
     wchar_t title_w[128];
     const char *dn = game_profile()->display_name;
-    swprintf(title_w, sizeof title_w / sizeof title_w[0], L"%hs (PC Recomp)", (dn && *dn) ? dn : "Universal NS2 Title");
+    swprintf(title_w, sizeof title_w / sizeof title_w[0], L"%hs", (dn && *dn) ? dn : "Universal NS2 Title");
     g_hwnd = CreateWindowExW(0, wc.lpszClassName, title_w, WND_STYLE, CW_USEDEFAULT, CW_USEDEFAULT, ow, oh, NULL,
                              NULL, inst, NULL);
     if (!g_hwnd) {
@@ -337,14 +338,11 @@ static void window_main(void *arg) {
         outer_size(g_hwnd, cw, ch, &ow, &oh);
         SetWindowPos(g_hwnd, HWND_BOTTOM, 0, 0, ow, oh, SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         if (!background) {
-            g_fs_pending = cfg_fullscreen();
             raise_window(g_hwnd);   // a frontend's player may have no way to reach a window left behind
             FLASHWINFO fw = {.cbSize = sizeof fw, .hwnd = g_hwnd, .dwFlags = FLASHW_TRAY | FLASHW_TIMERNOFG};
             FlashWindowEx(&fw);
-            if (g_fs_pending) {
-                g_fs_pending = 0;
-                PostMessageW(g_hwnd, WM_APP_FULLSCREEN, 0, 0);
-            }
+            if (cfg_fullscreen() && !is_fullscreen(g_hwnd))
+                toggle_fullscreen(g_hwnd);
         }
         note_applied();
         refresh_rate_update(g_hwnd, 1);
@@ -374,8 +372,10 @@ VkSurfaceKHR wsys_surface(VkInstance inst) {
     VkWin32SurfaceCreateInfoKHR si = {.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
                                       .hinstance = GetModuleHandleW(NULL), .hwnd = g_hwnd};
     VkSurfaceKHR surface = VK_NULL_HANDLE;
-    VkResult r = vkCreateWin32SurfaceKHR(inst, &si, NULL, &surface);
+    PFN_vkCreateWin32SurfaceKHR sl_create = (PFN_vkCreateWin32SurfaceKHR)vk_dlss_instance_proc(inst, "vkCreateWin32SurfaceKHR");
+    VkResult r = (sl_create ? sl_create : vkCreateWin32SurfaceKHR)(inst, &si, NULL, &surface);
     if (r != VK_SUCCESS) rt_log("gfx: vkCreateWin32SurfaceKHR failed (%d)", (int)r);
+    else if (sl_create) rt_log("gfx: Win32 surface created through NVIDIA Streamline (DLSS-G)");
     return r == VK_SUCCESS ? surface : VK_NULL_HANDLE;
 }
 
@@ -384,6 +384,8 @@ void wsys_client_size(int *w, int *h) {
     GetClientRect(g_hwnd, &rc);
     *w = rc.right, *h = rc.bottom;
 }
+
+void *wsys_native_hwnd(void) { return (void *)g_hwnd; }
 
 int wsys_minimized(void) { return IsIconic(g_hwnd) != 0; }
 

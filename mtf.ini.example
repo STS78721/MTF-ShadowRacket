@@ -1,41 +1,77 @@
-# Mario Tennis Fever (MTF ShadowRacket) — example / safe defaults
-# Hardware-agnostic baseline. Do not ship a personal mtf.ini in releases.
-# Users raise resolution, upscaling, and frame generation themselves after install.
-
-[paths]
-exefs = ./exefs
-romfs = ./romfs
-
-[performance]
-timer_1ms = 1
-replay_async = 0
-experimental_geometry = 1
-native_gs = 1
-nx2_read_nowait = 1
-LANG = en-US
-MENU_LANG = en
+# Mario Tennis Fever PC (SteelTemple MTF-ShadowRacket) — Clean Hardware-Agnostic Default Profile
+# Copy to mtf.ini or edit live in-game via F1 / MTFLauncher.
+# Do not ship a personal mtf.ini in releases.
 
 [display]
-operation_mode = docked
-window_size = 1920x1080
+# fullscreen: 0 = Windowed (default), 1 = Fullscreen, 2 = Borderless
 fullscreen = 0
+window_size = 1920x1080
 output_res = 1920x1080
-# original = native ~1706x960 internal; leave unset/original for the safe baseline
+# aspect: fit (default), auto, 16:9, 21:9, 16:10, stretch
+aspect = fit
+# gpu_name = (leave unset for automatic discrete Vulkan GPU selection)
+# upscaler: fsr (AMD FSR 1.0, default), fsr4 (AMD FSR 4.1.2 ML), fsr3 (AMD FSR 3.1),
+#           dlss (NVIDIA Streamline DLSS), xess (Intel XeSS 2), nis (NVIDIA NIS),
+#           mako (MAKO Scaler), bilinear, off
 upscaler = fsr
+# upscaler_preset: native (DLAA), ultra_quality, quality (default), balanced, performance, ultra_performance
 upscaler_preset = quality
+# dlss_model: auto, transformer2 (DLSS 4.5 M/L, default), transformer (DLSS 4 K), cnn (Preset F)
+dlss_model = transformer2
+# fsr4_model: auto (GPU optimal, default), lite (INT8 Lite for handheld / fast)
+fsr4_model = auto
 sharpness = 80
+# fg_mode: off (default), dlss_fg (NVIDIA Streamline DLSS-G on RTX 40/50),
+#          fsr3_fg (AMD Native Vulkan FSR Frame Gen 2x), xefg (Intel XeSS-FG / MFG DX12 interop),
+#          optical_flow (Universal GPU Optical Flow, all Vulkan GPUs)
+fg_mode = off
+# fg_mult: 2x (default), 3x, 4x; RTX 50 DLSS-G also supports 6x (AMD FSR FG is fixed 2x)
+fg_mult = 2x
+# fg_flow: GPU Optical Flow motion sensitivity (10..100, default 80)
+fg_flow = 80
+# reflex: NVIDIA Reflex / Streamline PCL low latency (off, on, boost)
+reflex = off
+# antilag2: AMD Anti-Lag 2 low latency on Radeon / Steam Deck (off, on)
+antilag2 = off
+# xell: Intel Xe Low Latency (XeLL, libxell.dll) (off [default], on; auto-engaged with XeSS-FG)
+xell = off
+# framewarp: EXPERIMENTAL Reflex 2-style pure-Vulkan Frame Warp (0 = off [default], 1 = on)
+framewarp = 0
+# vk_present: fifo (tear-free V-Sync, default), mailbox, immediate
+vk_present = fifo
 perf_overlay = off
-vk_present = mailbox
-smaa = 0
-fxaa = 0
 color_preset = default
+
+[graphics]
+# resolution: original (Switch 2 baseline, default), 720, 900, 1080, 1440, 2160 (4K)
+resolution = original
+aniso = 16
 
 [frame rate]
 fps_limit = 60
-realtime = 1
-cloth_realtime = 1
-fg_mode = off
+
+[audio]
+volume = 100
+# audio_channels: stereo (default), 5.1, auto
+audio_channels = stereo
 
 [input]
+# pad_backend: auto (default), xinput, all
+pad_backend = auto
 pad_layout = auto
-rumble_strength = 100
+stick_deadzone = 8
+# dualsense: 0 = off (default), 1 = native Sony DualSense haptics & adaptive triggers
+dualsense = 0
+
+[language]
+# Supported (14 languages, no Russian): en-US, en-GB, ja, fr, fr-CA, de, it, es, es-419, nl, pt-BR, ko, zh-Hans, zh-Hant
+# Leave auto (or unset) for automatic OS language detection (unsupported locales fall back cleanly to en-US).
+lang = auto
+# menu_theme: tennis (default), light, dark
+menu_theme = tennis
+
+[performance]
+# memory: auto (mirror on discrete GPUs, import on UMA/iGPUs)
+memory = auto
+pipe_skip = fullscreen
+pipe_prebuild = 1

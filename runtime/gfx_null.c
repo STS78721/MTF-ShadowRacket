@@ -70,6 +70,7 @@ static void null_replay(uint64_t handle) {
         switch (h->op) {
         case OP_END: return;
         case OP_WAIT_SYNC: break;   // fulfilled by submit preparation; never reread its source here
+        case OP_FENCE_SYNC: break;   // fenced on submit in nvn_api_core.c
         case OP_SIGNAL_EVENT: {
             const p_signal_event *e = a;
             if (e->mode == NVN_EVENT_SIGNAL_MODE_ADD) __atomic_fetch_add(e->val, e->value, __ATOMIC_RELEASE);
@@ -117,6 +118,8 @@ static void null_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     (void)t, (void)crop, (void)at_ns;
     __atomic_fetch_add(&gfx_counters.frames, 1, __ATOMIC_RELAXED);
 }
+__attribute__((weak)) void gfx_frame_start(void) {}
+__attribute__((weak)) void gfx_frame_end_sim(void) {}
 
 static void null_finish(void) {}
 

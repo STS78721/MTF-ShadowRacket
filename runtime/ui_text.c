@@ -15,7 +15,7 @@ typedef struct { const char *lang; const char *const *text; } Row;
 #define LANG_NAMES \
     [UI_MENU_LANGNAME_EN] = "English", [UI_MENU_LANGNAME_JA] = "日本語", [UI_MENU_LANGNAME_FR] = "Français", \
     [UI_MENU_LANGNAME_DE] = "Deutsch", [UI_MENU_LANGNAME_IT] = "Italiano", [UI_MENU_LANGNAME_ES] = "Español", \
-    [UI_MENU_LANGNAME_NL] = "Nederlands", [UI_MENU_LANGNAME_RU] = "Русский", \
+    [UI_MENU_LANGNAME_NL] = "Nederlands", [UI_MENU_LANGNAME_PT_BR] = "Português (Brasil)", [UI_MENU_LANGNAME_RU] = "Русский", \
     [UI_MENU_LANGNAME_ZH_HANS] = "简体中文", [UI_MENU_LANGNAME_ZH_HANT] = "繁體中文", [UI_MENU_LANGNAME_KO] = "한국어"
 
 // SWKBD: TITLE, PROMPT, DEFAULT_NAME (at most 9 UTF-16 units, no '@' '%' '\'), OK, CANCEL, PAD_HINT.
@@ -24,7 +24,7 @@ typedef struct { const char *lang; const char *const *text; } Row;
     [UI_SWKBD_CANCEL] = cancel, [UI_SWKBD_PAD_HINT] = hint, LANG_NAMES
 
 static const char *const text_en[UI_TEXT_COUNT] = {
-    SWKBD("Text entry", "Enter a name", "Horse", "OK", "Cancel", "Controller: A = OK, B = Cancel"),
+    SWKBD("Text entry", "Enter a name", "Player", "OK", "Cancel", "Controller: A = OK, B = Cancel"),
 
     [UI_MENU_TITLE] = "Settings",
     [UI_MENU_TAB_SCREEN] = "Screen", [UI_MENU_TAB_GAME] = "Game", [UI_MENU_TAB_SOUND] = "Sound",
@@ -36,13 +36,15 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_RUMBLE_LOW] = "Low", [UI_MENU_RUMBLE_NORMAL] = "Normal", [UI_MENU_RUMBLE_STRONG] = "Strong",
     [UI_MENU_CONSOLE_MODE_DESC] = "Plays the game as on a docked Switch 2 (TV) or in handheld mode. The game picks its own resolution and detail for each mode.",
     [UI_MENU_FRAME_LIMIT_DESC] = "The game runs at 60 frames per second on the console. 30 halves the GPU load.",
-    [UI_MENU_MEMORY_MODE_DESC] = "How the GPU reads the game's memory. Import is fastest on discrete GPUs; Mirror copies modified ranges.",
-    [UI_MENU_MEMORY_IMPORT_REC] = "Import (recommended)",
+    [UI_MENU_MEMORY_MODE_DESC] = "How the GPU reads the game's memory. Auto (Mirror on discrete GPUs, Import on integrated GPUs) is fastest.",
+    [UI_MENU_MEMORY_IMPORT_REC] = "Import (iGPU / UMA)",
     [UI_MENU_GPU_DESC_RESTART] = "The graphics card that draws the game.",
     [UI_MENU_HINT_OK] = "OK", [UI_MENU_HINT_BACK] = "Back",
     [UI_MENU_THEME] = "Menu theme",
+    [UI_MENU_THEME_STORYBOOK] = "Storybook Meadow",
     [UI_MENU_THEME_TENNIS] = "SteelTemple ShadowRacket", [UI_MENU_THEME_LIGHT] = "Light", [UI_MENU_THEME_DARK] = "Dark",
-    [UI_MENU_THEME_DESC] = "The colours and court motif of this menu. SteelTemple ShadowRacket: stadium turf green, steel shadow, tennis balls & rackets. Light: grey and white with cyan. Dark: black with red accents.",
+    [UI_MENU_THEME_DESC] = "The colours and visual motif of this menu. SteelTemple ShadowRacket: championship court emerald and electric tennis yellow. Light: grey and white with cyan. Dark: black with red accents.",
+    [UI_MENU_THEME_DESC_STORYBOOK] = "The colours and visual motif of this menu. Storybook Meadow: lush meadow emerald, warm parchment text, golden stars and spotted egg emblem. Light: grey and white with cyan. Dark: black with red accents.",
     [UI_MENU_CONTINUE] = "Continue", [UI_MENU_QUIT] = "Quit game",
     [UI_MENU_ON] = "On", [UI_MENU_OFF] = "Off", [UI_MENU_AUTO] = "Automatic", [UI_MENU_DEFAULT_MARK] = "default",
     [UI_MENU_AFTER_RESTART] = "after restart", [UI_MENU_SET_BY_ENV] = "set by environment variable",
@@ -78,34 +80,47 @@ static const char *const text_en[UI_TEXT_COUNT] = {
                                 "more video memory and GPU time. A wider size (21:9) widens the camera's view and moves "
                                 "the HUD to the screen's corners; a taller one (16:10, Steam Deck) moves it to the top "
                                 "and bottom edges.",
-    [UI_MENU_RENDER_SCALE] = "3D render scale",
-    [UI_MENU_RENDER_SCALE_DESC] = "Size of the 3D scene relative to the game resolution; the game's FSR scales it to "
-                                  "that size. Above 100 % smooths jagged edges (supersampling) at a high GPU cost.",
-    [UI_MENU_RENDER_SCALE_GAME] = "Game (83 %)",
-    [UI_MENU_UPSCALER] = "Scaling to the window",
-    [UI_MENU_UPSCALER_DESC] = "How the picture is scaled when the window is larger than the game resolution. FSR keeps "
-                              "edges and detail sharper than bilinear.",
+    [UI_MENU_RENDER_SCALE] = "Render scale (UE5 TSR)",
+    [UI_MENU_RENDER_SCALE_DESC] = "Internal UE5 3D render resolution percentage (r.ScreenPercentage). Below 100% uses UE5 "
+                                  "Temporal Super Resolution for higher FPS; above 100% supersamples. Restart to apply.",
+    [UI_MENU_RENDER_SCALE_GAME] = "Game Default",
+    [UI_MENU_UPSCALER] = "Upscaler",
+    [UI_MENU_UPSCALER_DESC] = "Super resolution and scaling: AMD FSR 1.0 (default), AMD FSR 4 (4.1.2 ML — Windows, "
+                              "Linux & Steam Deck), AMD FSR 3.1 (temporal), NVIDIA Streamline DLSS 4/4.5 (RTX), "
+                              "Intel XeSS 2 (Windows), NVIDIA NIS, MAKO Scaler, Bilinear, or Off. Restart for temporal modes.",
     [UI_MENU_UPSCALER_FSR] = "AMD FSR 1", [UI_MENU_UPSCALER_FSR3] = "AMD FSR 3.1",
     [UI_MENU_UPSCALER_FSR3_DESC] = "AMD FidelityFX Super Resolution 3.1 with decoupled temporal upscaling and frame pacing.",
     [UI_MENU_UPSCALER_BILINEAR] = "Bilinear",
     [UI_MENU_UPSCALE_PRESET] = "Upscaler quality preset",
-    [UI_MENU_UPSCALE_PRESET_DESC] = "Picks the 3D render scale for the upscaler: Quality 67 %, Balanced 58 %, "
-                                    "Performance 50 %, Ultra Performance 33 %, Native 100 %.",
+    [UI_MENU_UPSCALE_PRESET_DESC] = "Internal 3D render scale for DLSS, FSR 4, FSR 3.1, and XeSS: Native AA / DLAA (100%), "
+                                    "Ultra Quality (77%), Quality (67%), Balanced (58%), Performance (50%), Ultra Performance (33%). Restart.",
+    [UI_MENU_DLSS_MODEL] = "DLSS AI model",
+    [UI_MENU_DLSS_MODEL_DESC] = "NVIDIA Streamline DLSS neural model: Transformer 2 (DLSS 4.5 Preset M/L), Transformer "
+                                "(DLSS 4 Preset K), CNN (Preset F), or Auto.",
+    [UI_MENU_FSR4_MODEL] = "FSR 4 neural model",
+    [UI_MENU_FSR4_MODEL_DESC] = "AMD FSR 4.1.2 model selection: Auto (FP8 on RDNA 4, INT8 on RDNA 3/2, INT8 Lite on "
+                                "Steam Deck / non-AMD GPUs) or force INT8 Lite for faster handheld/iGPU inference. Restart.",
     [UI_MENU_FG_MODE] = "Frame Generation",
-    [UI_MENU_FG_MODE_DESC] = "Generates interpolated frames between rendered frames to multiply smoothness. "
-                             "Intel XeSS MFG, AMD FSR 3.1 FG, and Nodix MSM-FG provide GPU compute motion interpolation across hardware.",
+    [UI_MENU_FG_MODE_DESC] = "Multi-vendor Frame Generation: NVIDIA Streamline DLSS-G (RTX 40/50), AMD Native Vulkan "
+                             "FSR Frame Gen (SDK 2.4.0, all Vulkan GPUs), Intel XeSS-FG (SDK 3.0.2 DX12 interop), or "
+                             "Universal GPU Optical Flow (Windows & Linux).",
     [UI_MENU_FG_MULT] = "Frame Gen multiplier",
-    [UI_MENU_FG_MULT_DESC] = "Number of presented frames per rendered frame. 2x and 3x are universally supported across "
-                             "all Super Motion modes, and 4x/6x are supported via compute on modern GPUs.",
+    [UI_MENU_FG_MULT_DESC] = "Presented frames per rendered frame (2x = 120 FPS, 3x = 180 FPS, 4x = 240 FPS, 6x on RTX 50).",
     [UI_MENU_REFLEX] = "NVIDIA Reflex Low Latency",
-    [UI_MENU_REFLEX_DESC] = "Synchronises CPU simulation and GPU submission via VK_NV_low_latency2 to eliminate the "
-                            "render queue and minimize input lag.",
+    [UI_MENU_REFLEX_DESC] = "Synchronises CPU simulation and GPU submission via VK_NV_low_latency2 / Streamline Reflex "
+                            "to minimize input lag.",
     [UI_MENU_ANTILAG2] = "AMD Anti-Lag 2",
     [UI_MENU_ANTILAG2_DESC] = "Synchronises CPU frame pacing with GPU execution via VK_AMD_anti_lag to minimize click-to-photon "
-                              "latency on AMD Radeon GPUs.",
+                              "latency on AMD Radeon GPUs & Steam Deck.",
+    [UI_MENU_FRAMEWARP] = "Frame Warp (Reflex 2 — Experimental)",
+    [UI_MENU_FRAMEWARP_DESC] = "Experimental pure-Vulkan late camera reprojection (~0.09 ms at 4K) that works on NVIDIA, "
+                               "AMD, Intel, and Steam Deck. Off by default; enable only for testing.",
+    [UI_MENU_FRAMEWARP_MODE] = "Frame Warp mode (Experimental)",
+    [UI_MENU_FRAMEWARP_MODE_DESC] = "Which late-latched input drives experimental Frame Warp: Auto (mouse/camera), "
+                                    "Camera stick, Left stick, or Demo sweep.",
     [UI_MENU_XELL] = "Intel Xe Low Latency (XeLL)",
-    [UI_MENU_XELL_DESC] = "Intel Xe Low Latency frame pacing for Intel Arc and Iris Xe graphics. Dynamically synchronizes "
-                          "render dispatch and presentation to reduce click-to-photon latency.",
+    [UI_MENU_XELL_DESC] = "Intel Xe Low Latency (XeLL) frame pacing via libxell.dll. Works standalone or automatically "
+                          "alongside Intel XeSS-FG to minimize click-to-photon latency.",
     [UI_MENU_XESS_QUALITY] = "Intel XeSS Quality Preset",
     [UI_MENU_XESS_QUALITY_DESC] = "Picks the Intel XeSS super sampling mode: Ultra Quality Plus (1.3x), Ultra Quality (1.5x), "
                                   "Quality (1.7x), Balanced (2.0x), Performance (2.3x), Ultra Performance (3.0x), or Native AA (1.0x). "
@@ -125,19 +140,18 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_LOW_LATENCY_DESC] = "Reduces render queue latency with NVIDIA Reflex, AMD Anti-Lag 2, or Intel XeLL.",
     [UI_MENU_FRAME_GEN] = "Frame generation",
     [UI_MENU_FRAME_GEN_DESC] = "Enables frame interpolation with Nodix Super Motion, FSR 3.1 FG, or XeSS Frame Generation.",
-    [UI_MENU_ASPECT] = "Fit picture to window",
-    [UI_MENU_ASPECT_DESC] = "When the window's shape differs from the game resolution's (a 16:9 picture on a 21:9 "
-                            "screen): keep the picture's shape with black bars, or stretch it over the window. "
-                            "This does not expand the camera's view.",
+    [UI_MENU_ASPECT] = "Aspect ratio",
+    [UI_MENU_ASPECT_DESC] = "Display aspect ratio: 16:9 (Fit), Auto (matches display), native 21:9 Ultrawide (e.g. "
+                            "3440x1440 / 2560x1080), 16:10 (Steam Deck / 1280x800), or Stretch. Restart for 21:9 / 16:10.",
     [UI_MENU_ASPECT_FIT] = "Black bars", [UI_MENU_ASPECT_STRETCH] = "Stretch",
     [UI_MENU_FOV] = "Field of view",
-    [UI_MENU_FOV_DESC] = "How much of the world the camera shows, in percent of the game's own. Game version 1.4.3 only.",
-    [UI_MENU_SHARPNESS] = "FSR sharpness",
-    [UI_MENU_SHARPNESS_DESC] = "Sharpening after FSR scaling; 0 turns it off.",
+    [UI_MENU_FOV_DESC] = "How much of the world the camera shows, in percent of the game's own.",
+    [UI_MENU_SHARPNESS] = "Upscaler sharpness",
+    [UI_MENU_SHARPNESS_DESC] = "Adaptive RCAS sharpening strength for FSR 4, FSR 3.1, FSR 1.0, NVIDIA NIS, and MAKO Scaler; 0 turns it off.",
     [UI_MENU_SMRS_SHARPNESS] = "Super Motion sharpness",
-    [UI_MENU_SMRS_SHARPNESS_DESC] = "Nodix SMRS spatial reconstruction and edge enhancement filter; 0 turns it off.",
+    [UI_MENU_SMRS_SHARPNESS_DESC] = "Spatial reconstruction and edge enhancement filter; 0 turns it off.",
     [UI_MENU_FG_FLOW] = "Optical flow sensitivity",
-    [UI_MENU_FG_FLOW_DESC] = "Motion vector interpolation smoothness for Super Motion & MFG.",
+    [UI_MENU_FG_FLOW_DESC] = "Motion-vector interpolation blend sensitivity for GPU Optical-Flow Frame Generation.",
     [UI_MENU_COLOR] = "Colour",
     [UI_MENU_COLOR_PRESET] = "Colour profile",
     [UI_MENU_COLOR_PRESET_DESC] = "Sets the four values below. Vivid: more contrast and saturation, shadows opened a "
@@ -187,6 +201,10 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_RUMBLE_CURVE_DESC] = "Lower values make weak vibration stronger.",
     [UI_MENU_RUMBLE_TRIGGERS] = "Trigger vibration (Xbox)",
     [UI_MENU_RUMBLE_TRIGGERS_DESC] = "Vibrates the triggers of an Xbox controller too.",
+    [UI_MENU_PAD_BACKEND] = "Controller backend",
+    [UI_MENU_PAD_BACKEND_DESC] = "Which Windows driver API reads controllers (restart required). Choose XInput only if a 2.4GHz wireless dongle (such as GameSir Cyclone 2) is not detected.",
+    [UI_MENU_PAD_BACKEND_AUTO] = "Automatic", [UI_MENU_PAD_BACKEND_XINPUT] = "XInput only",
+    [UI_MENU_PAD_BACKEND_ALL] = "All backends",
     [UI_MENU_PAD_LAYOUT] = "Button layout",
     [UI_MENU_PAD_LAYOUT_DESC] = "Which button is A. Nintendo: the right one, as on a Switch. Xbox: the bottom one, as "
                                 "labelled on an Xbox controller (cross on a PlayStation controller). Automatic picks "
@@ -241,13 +259,13 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_BIND_LSTICK_DOWN] = "Move back",
     [UI_BIND_RSTICK_LEFT] = "Camera left", [UI_BIND_RSTICK_UP] = "Camera up", [UI_BIND_RSTICK_RIGHT] = "Camera right",
     [UI_BIND_RSTICK_DOWN] = "Camera down",
-    [UI_BIND_DESC_A] = "Interact, pick up, talk.", [UI_BIND_DESC_B] = "Run, cancel, go back.",
-    [UI_BIND_DESC_X] = "Jump.", [UI_BIND_DESC_Y] = "Attack.", [UI_BIND_DESC_LCLICK] = "Crouch.",
-    [UI_BIND_DESC_RCLICK] = "First-person view.", [UI_BIND_DESC_L] = "Abilities.",
-    [UI_BIND_DESC_R] = "Throw a weapon.", [UI_BIND_DESC_ZL] = "Shield, lock on.", [UI_BIND_DESC_ZR] = "Bow.",
-    [UI_BIND_DESC_PLUS] = "Menu, inventory.", [UI_BIND_DESC_MINUS] = "Map.",
+    [UI_BIND_DESC_A] = "Confirm, Topspin shot.", [UI_BIND_DESC_B] = "Cancel, Slice shot.",
+    [UI_BIND_DESC_X] = "Lob / Drop shot.", [UI_BIND_DESC_Y] = "Flat shot.", [UI_BIND_DESC_LCLICK] = "Left stick press.",
+    [UI_BIND_DESC_RCLICK] = "Right stick press / camera.", [UI_BIND_DESC_L] = "Left shoulder action.",
+    [UI_BIND_DESC_R] = "Zone Speed / Special shot.", [UI_BIND_DESC_ZL] = "Left trigger action.", [UI_BIND_DESC_ZR] = "Trick / Fever shot.",
+    [UI_BIND_DESC_PLUS] = "Pause / Menu.", [UI_BIND_DESC_MINUS] = "Secondary menu / Info.",
     [UI_BIND_DESC_DPAD] = "Quick-select.",
-    [UI_BIND_DESC_MOVE] = "Moves Link like the left stick. The controller's left stick always works too.",
+    [UI_BIND_DESC_MOVE] = "Moves the character like the left stick. The controller's left stick always works too.",
     [UI_BIND_DESC_CAMERA] = "Turns the camera like the right stick. The mouse and the controller's right stick always "
                             "work too.",
     [UI_KEY_SPACE] = "Space", [UI_KEY_TAB] = "Tab", [UI_KEY_LSHIFT] = "Left Shift", [UI_KEY_LCTRL] = "Left Ctrl",
@@ -370,7 +388,7 @@ static const char *const text_en[UI_TEXT_COUNT] = {
 };
 
 static const char *const text_ru[UI_TEXT_COUNT] = {
-    SWKBD("Ввод текста", "Введите имя", "Лошадь", "ОК", "Отмена", "Контроллер: A — ОК, B — отмена"),
+    SWKBD("Ввод текста", "Введите имя", "Игрок", "ОК", "Отмена", "Контроллер: A — ОК, B — отмена"),
 
     [UI_MENU_TITLE] = "Настройки",
     [UI_MENU_TAB_SCREEN] = "Экран", [UI_MENU_TAB_GAME] = "Игра", [UI_MENU_TAB_SOUND] = "Звук",
@@ -382,13 +400,15 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_RUMBLE_LOW] = "Слабая", [UI_MENU_RUMBLE_NORMAL] = "Обычная", [UI_MENU_RUMBLE_STRONG] = "Сильная",
     [UI_MENU_CONSOLE_MODE_DESC] = "Режим консоли Switch 2: ТВ (док-станция) или портативный.",
     [UI_MENU_FRAME_LIMIT_DESC] = "Ограничение частоты кадров (на консоли — 60 к/с).",
-    [UI_MENU_MEMORY_MODE_DESC] = "Способ доступа GPU к памяти игры.",
-    [UI_MENU_MEMORY_IMPORT_REC] = "Импорт (рекомендуется)",
+    [UI_MENU_MEMORY_MODE_DESC] = "Способ доступа GPU к памяти игры. Авто (Зеркало на дискретных GPU, Импорт на встроенных) — быстрее всего.",
+    [UI_MENU_MEMORY_IMPORT_REC] = "Импорт (встроенные GPU / UMA)",
     [UI_MENU_GPU_DESC_RESTART] = "Видеокарта для отрисовки игры.",
     [UI_MENU_HINT_OK] = "OK", [UI_MENU_HINT_BACK] = "Назад",
     [UI_MENU_THEME] = "Тема меню",
+    [UI_MENU_THEME_STORYBOOK] = "Сказочный луг",
     [UI_MENU_THEME_TENNIS] = "SteelTemple ShadowRacket", [UI_MENU_THEME_LIGHT] = "Светлая", [UI_MENU_THEME_DARK] = "Тёмная",
-    [UI_MENU_THEME_DESC] = "Цвета и оформление меню. SteelTemple ShadowRacket: зелёный корт, стальная тень, мячи и ракетки. Светлая: серый и белый. Тёмная: чёрный с красным.",
+    [UI_MENU_THEME_DESC] = "Цвета и оформление меню. Светлая: серый и белый. Тёмная: чёрный с красным.",
+    [UI_MENU_THEME_DESC_STORYBOOK] = "Цвета и оформление меню. Сказочный луг: изумрудный лес, тёплый пергамент, золотые звёзды и пятнистое яйцо. Светлая: серый и белый. Тёмная: чёрный с красным.",
     [UI_MENU_CONTINUE] = "Продолжить", [UI_MENU_QUIT] = "Выйти из игры",
     [UI_MENU_ON] = "Вкл.", [UI_MENU_OFF] = "Выкл.", [UI_MENU_AUTO] = "Автоматически",
     [UI_MENU_DEFAULT_MARK] = "по умолчанию",
@@ -436,6 +456,12 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_UPSCALER_FSR] = "AMD FSR 1", [UI_MENU_UPSCALER_FSR3] = "AMD FSR 3.1",
     [UI_MENU_UPSCALER_FSR3_DESC] = "AMD FidelityFX Super Resolution 3.1 с раздельным масштабированием и генерацией кадров.",
     [UI_MENU_UPSCALER_BILINEAR] = "Билинейное",
+    [UI_MENU_DLSS_MODEL] = "Модель ИИ DLSS",
+    [UI_MENU_DLSS_MODEL_DESC] = "Нейросеть NVIDIA Streamline DLSS: Transformer 2 (DLSS 4.5), Transformer (DLSS 4), CNN или Авто.",
+    [UI_MENU_FRAMEWARP] = "Frame Warp (Reflex 2 — Эксп.)",
+    [UI_MENU_FRAMEWARP_DESC] = "Экспериментальная поздняя репроекция камеры на чистом Vulkan (NVIDIA, AMD, Intel, Steam Deck). По умолчанию выкл.",
+    [UI_MENU_FRAMEWARP_MODE] = "Режим Frame Warp (Эксп.)",
+    [UI_MENU_FRAMEWARP_MODE_DESC] = "Источник ввода для экспериментального Frame Warp: Авто, правый стик, левый стик или демо.",
     [UI_MENU_ASPECT] = "Подгонка картинки под окно",
     [UI_MENU_ASPECT_DESC] = "Когда форма окна отличается от разрешения игры (картинка 16:9 на экране 21:9): сохранить "
                             "форму картинки с чёрными полосами или растянуть её на всё окно. Обзор камеры не расширяется.",
@@ -497,6 +523,10 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_RUMBLE_CURVE_DESC] = "Чем ниже значение, тем сильнее слабая вибрация.",
     [UI_MENU_RUMBLE_TRIGGERS] = "Вибрация триггеров (Xbox)",
     [UI_MENU_RUMBLE_TRIGGERS_DESC] = "Вибрация и в триггерах контроллера Xbox.",
+    [UI_MENU_PAD_BACKEND] = "Драйвер контроллера",
+    [UI_MENU_PAD_BACKEND_DESC] = "Какой API Windows читает геймпады (нужен перезапуск). Выберите «Только XInput», если 2.4 ГГц-донгл не определяется.",
+    [UI_MENU_PAD_BACKEND_AUTO] = "Автоматически", [UI_MENU_PAD_BACKEND_XINPUT] = "Только XInput",
+    [UI_MENU_PAD_BACKEND_ALL] = "Все драйверы",
     [UI_MENU_PAD_LAYOUT] = "Раскладка кнопок",
     [UI_MENU_PAD_LAYOUT_DESC] = "Какая кнопка работает как A. Nintendo: правая, как на Switch. Xbox: нижняя, как "
                                 "подписано на контроллере Xbox (крест на контроллере PlayStation). Автоматически: "
@@ -561,7 +591,7 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_BIND_DESC_R] = "Бросок оружия.", [UI_BIND_DESC_ZL] = "Щит, захват цели.", [UI_BIND_DESC_ZR] = "Лук.",
     [UI_BIND_DESC_PLUS] = "Меню, инвентарь.", [UI_BIND_DESC_MINUS] = "Карта.",
     [UI_BIND_DESC_DPAD] = "Быстрый выбор.",
-    [UI_BIND_DESC_MOVE] = "Двигает Линка, как левый стик. Левый стик контроллера тоже всегда работает.",
+    [UI_BIND_DESC_MOVE] = "Двигает персонажа, как левый стик. Левый стик контроллера тоже всегда работает.",
     [UI_BIND_DESC_CAMERA] = "Поворачивает камеру, как правый стик. Мышь и правый стик контроллера тоже всегда "
                             "работают.",
     [UI_KEY_SPACE] = "Пробел", [UI_KEY_TAB] = "Tab", [UI_KEY_LSHIFT] = "Левый Shift", [UI_KEY_LCTRL] = "Левый Ctrl",
@@ -688,17 +718,17 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
 };
 
 #define SWKBD_ONLY(name, ...) static const char *const name[UI_TEXT_COUNT] = {SWKBD(__VA_ARGS__)}
-SWKBD_ONLY(text_ja, "文字入力", "名前を入力してください", "ウマ", "OK", "キャンセル", "コントローラー: A = OK、B = キャンセル");
-SWKBD_ONLY(text_fr, "Saisie de texte", "Entrez un nom", "Cheval", "OK", "Annuler", "Manette : A = OK, B = Annuler");
-SWKBD_ONLY(text_de, "Texteingabe", "Gib einen Namen ein", "Pferd", "OK", "Abbrechen", "Controller: A = OK, B = Abbrechen");
-SWKBD_ONLY(text_it, "Inserimento testo", "Inserisci un nome", "Cavallo", "OK", "Annulla", "Controller: A = OK, B = Annulla");
-SWKBD_ONLY(text_es, "Introducir texto", "Introduce un nombre", "Caballo", "Aceptar", "Cancelar",
+SWKBD_ONLY(text_ja, "文字入力", "名前を入力してください", "プレイヤー", "OK", "キャンセル", "コントローラー: A = OK、B = キャンセル");
+SWKBD_ONLY(text_fr, "Saisie de texte", "Entrez un nom", "Joueur", "OK", "Annuler", "Manette : A = OK, B = Annuler");
+SWKBD_ONLY(text_de, "Texteingabe", "Gib einen Namen ein", "Spieler", "OK", "Abbrechen", "Controller: A = OK, B = Abbrechen");
+SWKBD_ONLY(text_it, "Inserimento testo", "Inserisci un nome", "Giocatore", "OK", "Annulla", "Controller: A = OK, B = Annulla");
+SWKBD_ONLY(text_es, "Introducir texto", "Introduce un nombre", "Jugador", "Aceptar", "Cancelar",
            "Mando: A = Aceptar, B = Cancelar");
-SWKBD_ONLY(text_nl, "Tekstinvoer", "Voer een naam in", "Paard", "OK", "Annuleren", "Controller: A = OK, B = Annuleren");
-SWKBD_ONLY(text_pt, "Inserir texto", "Introduz um nome", "Cavalo", "OK", "Cancelar", "Comando: A = OK, B = Cancelar");
-SWKBD_ONLY(text_zh_hans, "文字输入", "请输入名字", "马儿", "确定", "取消", "手柄：A 确定，B 取消");
-SWKBD_ONLY(text_zh_hant, "文字輸入", "請輸入名字", "馬兒", "確定", "取消", "手把：A 確定，B 取消");
-SWKBD_ONLY(text_ko, "문자 입력", "이름을 입력하세요", "말", "확인", "취소", "컨트롤러: A 확인, B 취소");
+SWKBD_ONLY(text_nl, "Tekstinvoer", "Voer een naam in", "Speler", "OK", "Annuleren", "Controller: A = OK, B = Annuleren");
+SWKBD_ONLY(text_pt, "Inserir texto", "Introduz um nome", "Jogador", "OK", "Cancelar", "Comando: A = OK, B = Cancelar");
+SWKBD_ONLY(text_zh_hans, "文字输入", "请输入名字", "玩家", "确定", "取消", "手柄：A 确定，B 取消");
+SWKBD_ONLY(text_zh_hant, "文字輸入", "請輸入名字", "玩家", "確定", "取消", "手把：A 確定，B 取消");
+SWKBD_ONLY(text_ko, "문자 입력", "이름을 입력하세요", "플레이어", "확인", "취소", "컨트롤러: A 확인, B 취소");
 
 static const Row rows[] = {
     {"en", text_en}, {"ja", text_ja}, {"fr", text_fr}, {"de", text_de}, {"it", text_it}, {"es", text_es},

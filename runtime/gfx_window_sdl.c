@@ -22,6 +22,7 @@
 #include "game_profile.h"
 #include "gfx.h"
 #include "gfx_wsys.h"
+#include "host.h"
 #include "input.h"
 #include "input_sdl.h"
 #include "ui/menu.h"
@@ -195,8 +196,11 @@ static void handle(const SDL_Event *e) {
 static void window_main(void *arg) {
     (void)arg;
     g_window_tid = plat_thread_id();
-    SDL_SetHint(SDL_HINT_APP_ID, "totk-recomp");   // Wayland's app id: the desktop file and the taskbar match it
+    char app_id[64];
+    snprintf(app_id, sizeof app_id, "%s-pc", game_profile()->short_name);
+    SDL_SetHint(SDL_HINT_APP_ID, app_id);   // Wayland's app id: the desktop file and the taskbar match it
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "0");
+    input_configure_sdl_hints();
     g_video_ok = SDL_Init(SDL_INIT_VIDEO);
     if (!g_video_ok) rt_log("gfx: SDL video init failed (%s)", SDL_GetError());
     // SDL's Vulkan queries need its Vulkan loader, which a window would load at creation: the instance and the device
@@ -256,7 +260,11 @@ static void open_window(void *arg) {
     gfx_cfg_window_size(&w, &h);
     char title[128];
     const char *dn = game_profile()->display_name;
-    snprintf(title, sizeof title, "%s (PC Recomp)", (dn && *dn) ? dn : "Universal NS2 Title");
+    const char *base_title = (dn && *dn) ? dn : "Universal NS2 Title";
+    if (rt_port_version[0])
+        snprintf(title, sizeof title, "%s v%s", base_title, rt_port_version);
+    else
+        snprintf(title, sizeof title, "%s", base_title);
     g_win = SDL_CreateWindow(title, w, h, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!g_win) {
         rt_log("gfx: SDL_CreateWindow failed (%s)", SDL_GetError());
@@ -298,6 +306,15 @@ VkSurfaceKHR wsys_surface(VkInstance inst) {
 void wsys_client_size(int *w, int *h) {
     *w = *h = 0;
     if (g_win) SDL_GetWindowSizeInPixels(g_win, w, h);
+}
+
+void *wsys_native_hwnd(void) {
+#ifdef _WIN32
+    return g_win ? SDL_GetPointerProperty(SDL_GetWindowProperties(g_win), SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL)
+                 : NULL;
+#else
+    return NULL;
+#endif
 }
 
 int wsys_minimized(void) { return g_win && (SDL_GetWindowFlags(g_win) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)); }

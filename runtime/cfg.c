@@ -44,22 +44,29 @@ static const char *const known[] = {
     "GPU_DESWIZZLE", "GPU_INDEX", "GPU_NAME", "HIGHFPS_FIX", "INPUT", "INPUT_RECORD", "INPUT_SCRIPT", "LANG", "LIB_PREBUILD",
     "LIB_PREBUILD_KEEP", "LIB_PREBUILD_THREADS", "LIVE_INPUT", "LOCALE", "LOD_GUARD", "LOW_LATENCY", "MEMORY", "MENU_LANG", "MENU_TEST",
     "MENU_TEST_DIR", "MENU_TEST_SET", "MENU_THEME", "MINIMAL_LAYOUT", "MIRROR_GAP", "MOTION", "MOUSE_SENS", "MOVIE_HOST", "MOVIE_PACE", "NATIVE_GS", "NX2_READ_NOWAIT",
-    "NVN2_MODE_TRACE", "NVN2_MODE_TRACE_START_MS", "NVN2_MODE_TRACE_DURATION_MS", "ONE_PER_CORE", "OPERATION_MODE", "OUTPUT_RES", "PAD_LAYOUT", "PAIR_LOG", "PATCH_OUTPUT", "PATCH_SCENE", "PERF_OVERLAY", "PERF_SLOW_GPU_MS", "PERF_SLOW_MS", "PIPELINE_CACHE", "PIPE_MEMO", "PIPE_PREBUILD", "PIPE_SKIP", "PIPE_SYNC", "PIPE_WAIT",
+    "NVN2_MODE_TRACE", "NVN2_MODE_TRACE_START_MS", "NVN2_MODE_TRACE_DURATION_MS", "NO_LOGFILE", "NV_IABS_FIX", "ONE_PER_CORE", "OPERATION_MODE", "OUTPUT_RES", "PAD_BACKEND", "PAD_LAYOUT", "PAIR_LOG", "PATCH_OUTPUT", "PATCH_SCENE", "PERF_OVERLAY", "PERF_SLOW_GPU_MS", "PERF_SLOW_MS", "PIPELINE_CACHE", "PIPE_MEMO", "PIPE_PREBUILD", "PIPE_SKIP", "PIPE_SYNC", "PIPE_WAIT", "POOL_FINI_WAIT",
     "PRESENT_HOLD", "PREWARM_XLATE", "PROBE_IPC_CHILD", "PROBE_MOVIE", "PROBE_MOVIE_SHOT", "PROBE_NVN_CHILD", "PROBE_SERVICES_CHILD", "PROFILE", "PROFILE_CHAINS", "PROFILE_DIR", "PROFILE_FRAMES",
     "PROFILE_MAIN", "PROFILE_RENDER", "PROFILE_SLOW", "PUSH_SKIP", "PUSH_STAGE", "RDOC", "RDOC_DIR", "RDOC_DLL", "REALTIME", "REC_END", "REEXEC", "REFLEX",
     "RENDER_SCALE", "REPLAY_ASYNC", "RESOLUTION", "ANISO", "RES_HOOK",
     "REPLAY_CHECK", "RESOLVE_CHECK", "ROMFS", "ROMFS_INDEX", "ROMFS_MMAP", "ROMFS_MODS", "ROMFS_PATCHES",
     "ROMFS_PROOF_DIR", "ROMFS_VERIFY", "RUMBLE", "RUMBLE_CURVE", "RUMBLE_STRENGTH", "RUMBLE_TRIGGERS", "SAVE", "SHADER_CACHE",
     "SHADER_DUMP", "SHADER_FAILURE_DUMP", "SHADER_MEMO", "SHADOW", "SHARED_FONTS", "SHARPNESS", "SHOTS", "SHOTS_DIR", "SHOTS_FULL", "SKIP_COMPUTE", "SKIP_DRAWS", "SKIP_STAGE", "SPEED_PROBE", "SPIN", "SPIN_HANDOFF_US", "SPLIT_DRAWS", "SPLIT_US", "STICK_DEADZONE", "SWKBD_ANSWER",
-    "SWKBD_TEST", "TEST_PAD", "TEST_PREPARE_SHADERS", "TEX_ALIAS", "TEX_HASH", "TEX_MEMO", "TEX_VRAM_PRESSURE", "TIMER_1MS", "REC_BATCH", "TRACE", "UBO_SNAPSHOT", "UPSCALER", "UPSCALER_PRESET", "VK_DYN_A2C", "VK_DYN_VERTEX", "VK_NOOPT", "VK_NO_FLOAT64",
+    "SWKBD_TEST", "TEST_PAD", "TEST_PREPARE_SHADERS", "TEX_ALIAS", "TEX_HASH", "TEX_MEMO", "TEX_VRAM_PRESSURE", "TIMER_1MS", "REC_BATCH", "TRACE", "UBO_SNAPSHOT", "UPSCALER", "UPSCALER_PRESET", "VK14", "VK14_HOST_COPY", "VK14_HOST_READBACK", "VK_DYN_A2C", "VK_DYN_VERTEX", "VK_NOOPT", "VK_NO_FLOAT64",
     "VK_PRESENT", "VK_RECORDER", "VK_SSBO_ALIGN", "VK_SUBGROUP", "VK_SUBGROUP_PIN", "VK_VALIDATION", "VOLUME", "VRAM_HEADROOM", "VS_OUTS",
     "WB_EXACT", "WB_FENCE_LIMIT", "WINDOW_SIZE", "XESS_PRESET", "XLATE", "XLATE_ID", "XLATE_PROCS", "ZERO_UPLOAD", "ZSTD_CHECK", "ZSTD_NATIVE",
     "ANTILAG2",
+    "DLSS_MODEL",
+    "DLSS_LOG",
+    "FSR4_MODEL",
     "FG_MODE",
     "FG_MULT",
     "FG_FLOW",
     "FG_STILL",
     "FG_TYPE",
+    "FRAMEWARP",
+    "FRAMEWARP_MODE",
+    "FRAMEWARP_STRENGTH",
+    "FRAMEWARP_DEBUG",
     "FXAA",
     "SMAA",
     "SSAO",
@@ -72,7 +79,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"FPS_LIMIT", "frame rate"}, {"FPS60", "frame rate"},
     {"REALTIME", "frame rate"}, {"CLOTH_REALTIME", "frame rate"}, {"HIGHFPS_FIX", "frame rate"},
     {"FULLSCREEN", "display"}, {"WINDOW_SIZE", "display"}, {"PERF_OVERLAY", "display"}, {"VK_PRESENT", "display"},
-    {"GPU_INDEX", "display"}, {"OUTPUT_RES", "display"}, {"RENDER_SCALE", "display"},
+    {"GPU_INDEX", "display"}, {"GPU_NAME", "display"}, {"OUTPUT_RES", "display"}, {"RENDER_SCALE", "display"},
     {"RESOLUTION", "graphics"}, {"ANISO", "graphics"}, {"UPSCALER", "display"},
     {"UPSCALER_PRESET", "display"}, {"REFLEX", "display"},
     {"LOW_LATENCY", "display"}, {"FRAME_GEN", "display"}, {"XESS_PRESET", "display"},
@@ -84,7 +91,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"MENU_LANG", "language"}, {"MENU_THEME", "language"}, {"LANG", "language"},
     {"VOLUME", "audio"}, {"AUDIO_CHANNELS", "audio"},
     {"MOTION", "input"}, {"RUMBLE_STRENGTH", "input"}, {"RUMBLE_CURVE", "input"}, {"RUMBLE_TRIGGERS", "input"},
-    {"PAD_LAYOUT", "input"}, {"STICK_DEADZONE", "input"}, {"MOUSE_SENS", "input"}, {"INPUT_RECORD", "input"},
+    {"PAD_BACKEND", "input"}, {"PAD_LAYOUT", "input"}, {"STICK_DEADZONE", "input"}, {"MOUSE_SENS", "input"}, {"INPUT_RECORD", "input"},
     {"DUALSENSE", "input"}, {"DUALSENSE_TRIGGERS", "input"}, {"DUALSENSE_TRIGGER_STRENGTH", "input"},
     {"DUALSENSE_AUDIO", "input"}, {"DUALSENSE_AUDIO_MODE", "input"}, {"DUALSENSE_VOL", "input"}, {"DUALSENSE_HAPTICS", "input"},
     {"BIND_A", "input"}, {"BIND_B", "input"}, {"BIND_X", "input"}, {"BIND_Y", "input"}, {"BIND_LCLICK", "input"},
@@ -114,6 +121,12 @@ static const struct { const char *key, *section; } sections[] = {
     {"FG_TYPE", "display"},
     {"FG_MULT", "display"},
     {"ANTILAG2", "display"},
+    {"DLSS_MODEL", "display"},
+    {"FSR4_MODEL", "display"},
+    {"FRAMEWARP", "display"},
+    {"FRAMEWARP_MODE", "display"},
+    {"FRAMEWARP_STRENGTH", "display"},
+    {"FRAMEWARP_DEBUG", "display"},
     {"FXAA", "display"},
     {"SMAA", "display"},
     {"AO", "display"},
@@ -129,25 +142,31 @@ static const struct { const char *key, *section; } sections[] = {
 static const CfgMeta metas[] = {
     // Screen
     {"FULLSCREEN", "0", "0|1", LIVE}, {"WINDOW_SIZE", "1920x1080", NULL, LIVE},
-    {"VK_PRESENT", "mailbox", "mailbox|fifo|immediate", LIVE}, {"GPU_INDEX", "", NULL, RESTART},
+    {"VK_PRESENT", "fifo", "mailbox|fifo|immediate", LIVE}, {"GPU_INDEX", "", NULL, RESTART},
     {"PERF_OVERLAY", "off", "off|fps|full", LIVE},
-    {"OUTPUT_RES", "1920x1080", NULL, LIVE}, {"RENDER_SCALE", "game", "game|33|50|58|67|75|100|125|150|200", LIVE},
+    {"OUTPUT_RES", "1920x1080", NULL, LIVE}, {"RENDER_SCALE", "game", "game|33|50|58|67|75|85|100|125|150|200", RESTART},
     {"RESOLUTION", "original", "original|720|900|1080|1440|2160", RESTART},
     {"ANISO", "16", "game|2|4|8|16", RESTART},
     {"RES_HOOK", "1", "0|1", LIVE},
     {"VK_NOOPT", "0", "0|1", RESTART},
-    {"UPSCALER", "fsr", "smrs|fsr|bilinear|off", LIVE}, {"SHARPNESS", "80", "0..100", LIVE},
-    {"UPSCALER_PRESET", "quality", "native|ultra_quality|quality|balanced|performance|ultra_performance", LIVE},
-    {"REFLEX", "boost", "off|on|boost", LIVE},
-    {"LOW_LATENCY", "boost", "auto|boost|on|off", LIVE},
+    {"UPSCALER", "fsr", "dlss|fsr4|fsr3|xess|fsr|nis|mako|bilinear|off|smrs", RESTART}, {"SHARPNESS", "80", "0..100", LIVE},
+    {"UPSCALER_PRESET", "quality", "native|ultra_quality|quality|balanced|performance|ultra_performance", RESTART},
+    {"DLSS_MODEL", "transformer2", "auto|cnn|transformer|transformer2", LIVE},
+    {"FSR4_MODEL", "auto", "auto|lite", RESTART},
+    {"REFLEX", "off", "off|on|boost", LIVE},
+    {"LOW_LATENCY", "off", "auto|boost|on|off", LIVE},
+    {"FRAMEWARP", "0", "0|1", LIVE},
+    {"FRAMEWARP_MODE", "auto", "auto|rstick|steer|demo", LIVE},
+    {"FRAMEWARP_STRENGTH", "1.0", "0.1..4.0", LIVE},
+    {"FRAMEWARP_DEBUG", "0", "0|1|2", LIVE},
     {"FRAME_GEN", "0", "0|1", LIVE},
-    {"FG_MODE", "off", "off|msm_fg|fsr3_fg|xefg", LIVE},
+    {"FG_MODE", "off", "off|auto|dlss_fg|optical_flow|msm_fg|fsr3_fg|xefg", LIVE},
     {"FG_MULT", "2x", "2x|3x|4x|6x", LIVE},
     {"FG_TYPE", "fixed", "fixed|adaptive", LIVE},
     {"FG_STILL", "1", "0|1", LIVE},
     {"FG_FLOW", "80", "10..100", LIVE},
     {"XESS_PRESET", "quality", "native|quality|balanced|performance|ultra_performance", RESTART},
-    {"ASPECT", "fit", "fit|stretch", LIVE}, {"FOV", "100", "70..140", LIVE},
+    {"ASPECT", "fit", "fit|auto|16:9|21:9|16:10|stretch", LIVE}, {"FOV", "100", "70..140", LIVE},
     // colour adjustment (vk_color.c); the preset is the menu's, the four values are what the present uses
     {"COLOR_PRESET", "default", "default|vivid|clarity|custom", LIVE}, {"COLOR_BRIGHTNESS", "0", "-30..30", LIVE},
     {"COLOR_CONTRAST", "100", "70..150", LIVE}, {"COLOR_SATURATION", "100", "50..200", LIVE},
@@ -164,7 +183,8 @@ static const CfgMeta metas[] = {
     {"VOLUME", "100", "0..100", LIVE},
     {"AUDIO_CHANNELS", "stereo", "auto|stereo|5.1", RESTART},
     {"MOTION", "1", "0|1", LIVE}, {"RUMBLE_STRENGTH", "130", "0..300", LIVE}, {"RUMBLE_CURVE", "0.6", "0.2..1.5", LIVE},
-    {"RUMBLE_TRIGGERS", "0", "0|1", LIVE}, {"PAD_LAYOUT", "auto", "auto|nintendo|xbox|xbox_prompts", LIVE},
+    {"RUMBLE_TRIGGERS", "0", "0|1", LIVE}, {"PAD_BACKEND", "auto", "auto|xinput|all", RESTART},
+    {"PAD_LAYOUT", "auto", "auto|nintendo|xbox|xbox_prompts", LIVE},
     {"DUALSENSE", "0", "0|1", LIVE},
     {"DUALSENSE_TRIGGERS", "1", "0|1", LIVE},
     {"DUALSENSE_TRIGGER_STRENGTH", "100", "0..100", LIVE},
@@ -174,12 +194,12 @@ static const CfgMeta metas[] = {
     {"DUALSENSE_HAPTICS", "1", "0|1", LIVE},
     {"STICK_DEADZONE", "8", "0..50", LIVE}, {"MOUSE_SENS", "1", "0..10", LIVE},
     {"MENU_LANG", "", "en|ru", LIVE},
-    {"MENU_THEME", "tennis", "tennis|light|dark", LIVE},
+    {"MENU_THEME", "", "storybook|tennis|light|dark", LIVE},
     // Advanced: scheduling
     {"ASYNC_PREEMPT", "1", "0|1|2", RESTART}, {"REPLAY_ASYNC", "0", "0|1", RESTART},
     {"FREE_CORES", "0", "0|1", RESTART}, {"TIMER_1MS", "1", "0|1", RESTART}, {"REC_BATCH", "0", "0..64", RESTART},
     // shaders and pipelines
-    {"PIPE_WAIT", "default", "default|draw", RESTART}, {"PIPE_SKIP", "any", "strict|any|fullscreen", RESTART},
+    {"PIPE_WAIT", "default", "default|draw", RESTART}, {"PIPE_SKIP", "fullscreen", "strict|any|fullscreen", RESTART},
     {"LIB_PREBUILD", "1", "0|1", RESTART}, {"LIB_PREBUILD_THREADS", "", "1..64", RESTART},
     {"PIPE_PREBUILD", "1", "0|1", RESTART}, {"PREWARM_XLATE", "", "1..64", RESTART}, {"GPL", "", "0|1", RESTART},
     // textures and memory
@@ -204,7 +224,7 @@ static const CfgMeta metas[] = {
     {"NVN2_MODE_TRACE_START_MS", "0", "0..600000", RESTART},
     {"NVN2_MODE_TRACE_DURATION_MS", "0", "0..600000", RESTART},
     {"INPUT_RECORD", "", NULL, RESTART},
-    {"ANTILAG2", "on", "off|on", LIVE},
+    {"ANTILAG2", "off", "off|on", LIVE},
     {"XELL", "off", "off|on|boost", LIVE},
     {"XESS_QUALITY", "quality", "ultra_quality_plus|ultra_quality|quality|balanced|performance|ultra_performance|aa", LIVE},
     {"FXAA", "1", "0|1", LIVE},
@@ -233,6 +253,7 @@ static char *trim(char *s) {
 static const char *unprefix(const char *name) {
     if (!name) return NULL;
     if (!strncmp(name, "NS2_", 4)) return name + 4;
+    if (!strncmp(name, "YATMB_", 6)) return name + 6;
     if (!strncmp(name, "FF_", 3)) return name + 3;
     if (!strncmp(name, "MTF_", 4)) return name + 4;
     if (!strncmp(name, "MKW_", 4)) return name + 4;
@@ -254,7 +275,7 @@ static void add(char *key, char *value, int line) {
     size_t vl = strlen(value);
     if (vl >= 2 && value[0] == '"' && value[vl - 1] == '"') value[vl - 1] = 0, value++;
     if (!*key) return;
-    if (!is_known(key)) rt_log("cfg: dkb.ini line %d: unknown key '%s'", line, key);
+    if (!is_known(key)) rt_log("cfg: %s line %d: unknown key '%s'", game_profile()->ini_name, line, key);
     if (!*value) return;   // "key =" leaves the setting at its default
     for (int i = 0; i < n_entries; i++)
         if (!strcmp(entries[i].key, key)) {   // a repeated key: the later line wins
@@ -279,7 +300,7 @@ int cfg_load(const char *path) {
         char *s = trim(p);
         char *eq = strchr(s, '=');
         if (*s && *s != '#' && *s != ';' && *s != '[') {
-            if (!eq) rt_log("cfg: dkb.ini line %d: no '=' in '%s'", line, s);
+            if (!eq) rt_log("cfg: %s line %d: no '=' in '%s'", game_profile()->ini_name, line, s);
             else {
                 *eq = 0;
                 add(trim(s), trim(eq + 1), line);
@@ -347,7 +368,7 @@ static const char *dkb_alias(const char *name) {
     char alias[96];
     const char *u = unprefix(name);
     if (!u || strlen(u) >= sizeof alias - 6) return NULL;
-    static const char *const kPrefixes[] = {"NS2", "FF", "MTF", "MKW", "DKB", "OOT", "TOTK"};
+    static const char *const kPrefixes[] = {"NS2", "YATMB", "FF", "MTF", "MKW", "DKB", "OOT", "TOTK"};
     for (size_t i = 0; i < sizeof kPrefixes / sizeof *kPrefixes; i++) {
         snprintf(alias, sizeof alias, "%s_%s", kPrefixes[i], u);
         const char *e = getenv(alias);
@@ -565,7 +586,7 @@ static void put(Out *o, const char *s, size_t n) {
     if (o->n + n + 1 > o->cap) {
         o->cap = (o->n + n + 1) * 2;
         o->buf = realloc(o->buf, o->cap);
-        if (!o->buf) rt_fatal("cfg: out of memory writing dkb.ini");
+        if (!o->buf) rt_fatal("cfg: out of memory writing %s", game_profile()->ini_name);
     }
     memcpy(o->buf + o->n, s, n);
     o->n += n;
@@ -613,7 +634,7 @@ int cfg_save_to(const char *path) {
     // after[i]: entries to write after line i (-1 = none); replace[i]: the entry whose value line i now carries
     int *replace = malloc(sizeof(int) * ((size_t)nl + 1)), *after_key = malloc(sizeof(int) * (size_t)(n + 1));
     char *drop = calloc((size_t)nl + 1, 1);   // lines of a reset key
-    if (!lines || !replace || !after_key || !drop) rt_fatal("cfg: out of memory writing dkb.ini");
+    if (!lines || !replace || !after_key || !drop) rt_fatal("cfg: out of memory writing %s", game_profile()->ini_name);
     for (int i = 0, at = 0; i < nl; i++) {
         size_t start = (size_t)at;
         while ((uint64_t)at < size && text[at] != '\n') at++;
@@ -758,13 +779,13 @@ static void load_ini(void) {
     for (int i = 0; i < n_entries; i++) {
         char var[128];
         snprintf(var, sizeof var, PREFIX "%s", entries[i].key);
-        if (env_of(var)) rt_log("cfg: %s (or its DKB_ name) is set in the environment and overrides dkb.ini", var);
+        if (env_of(var)) rt_log("cfg: %s is set in the environment and overrides %s", entries[i].key, game_profile()->ini_name);
     }
 }
 
 void cfg_init(void) {
     load_ini();
     if (profile_of())
-        rt_log("cfg: device profile Steam Deck: defaults for the keys dkb.ini does not set (DKB_DEVICE_PROFILE=desktop "
-               "turns it off)");
+        rt_log("cfg: device profile Steam Deck: defaults for the keys %s does not set (NS2_DEVICE_PROFILE=desktop "
+               "turns it off)", game_profile()->ini_name);
 }

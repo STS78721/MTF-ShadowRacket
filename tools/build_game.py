@@ -96,16 +96,44 @@ NINJA = UCRT / 'ninja.exe' if WIN else on_path('ninja')
 SDL3_DLLS = [UCRT / 'SDL3.dll', UCRT / 'libiconv-2.dll', UCRT / 'libopus-0.dll'] if WIN else []
 
 # Flags for generated code as LAS Recomp builds it (Makefile GENFLAGS, Windows), plus -march for the FP/SIMD lowering.
+# Shipped prebuilt runtime libraries use x86-64-v2 (SSE4.2) so older non-AVX2 CPUs never hit ILLEGAL_INSTRUCTION;
+# local player builds auto-use x86-64-v3 on AVX2+FMA CPUs or override via ST_CPU_ARCH=v2|v3.
+def _host_has_x86_v3() -> bool:
+    if sys.platform == 'win32':
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            # PF_AVX2_INSTRUCTIONS_AVAILABLE = 40
+            return bool(k32.IsProcessorFeaturePresent(40))
+        except Exception:
+            return False
+    try:
+        txt = Path('/proc/cpuinfo').read_text(errors='ignore')
+        for line in txt.splitlines():
+            if line.lower().startswith('flags'):
+                flags = set(line.split(':', 1)[1].split())
+                return {'avx2', 'fma', 'bmi1', 'bmi2', 'f16c'}.issubset(flags)
+    except OSError:
+        pass
+    return False
+
+
+_CPU_ENV = os.environ.get('ST_CPU_ARCH', '').strip().lower()
+_DEFAULT_MARCH = 'x86-64-v2' if _CPU_ENV in ('v2', 'sse', 'sse4.2', 'x86-64-v2') else (
+    'x86-64-v3' if _CPU_ENV in ('v3', 'avx2', 'x86-64-v3') else (
+        'x86-64-v2' if '--make-runtime-lib' in sys.argv else ('x86-64-v3' if _host_has_x86_v3() else 'x86-64-v2')
+    )
+)
 GEN_FLAGS = ['-O1', '-fno-strict-aliasing', '-Wno-return-type', '-Wno-unused-label', '-fvisibility=hidden',
-             '-march=x86-64-v3']
-RT_FLAGS = ['-O2', '-g', '-Wall', '-fno-strict-aliasing', '-march=x86-64-v3']
+             f'-march={_DEFAULT_MARCH}']
+RT_FLAGS = ['-O2', '-g', '-Wall', '-fno-strict-aliasing', f'-march={_DEFAULT_MARCH}']
 if WIN:
     # _WIN32_WINNT: Windows 10, the port's minimum. MSYS2's headers default to it, llvm-mingw's (the release toolchain)
     # to Windows 7, which hides the per-monitor DPI functions gfx_window_win.c and dpi_probe_win.c call.
     RT_FLAGS.append('-D_WIN32_WINNT=0x0A00')
     # -Xlinker passes the map path as one argument; -Wl, would split it at any comma in the build dir path
     LINK_FLAGS = ['-fuse-ld=lld', '-Wl,--stack,16777216']   # linker map is added per target in ninja_file()
-    LINK_LIBS = ['-lpsapi', '-lbcrypt', '-lvulkan-1', '-luser32', '-lgdi32', '-ldwmapi', '-limm32', '-lwinmm', '-lSDL3', '-lopus', '-l:libvpx.a', '-l:libdav1d.a', '-l:libzstd.a', '-l:libstdc++.a', '-l:libwinpthread.a']   # Vulkan back end; libvpx static (movies); libzstd static (resolution.c)
+    LINK_LIBS = ['-lpsapi', '-lbcrypt', '-lvulkan-1', '-luser32', '-lgdi32', '-ldwmapi', '-limm32', '-lwinmm', '-lmfplat', '-lmfuuid', '-lole32', '-lSDL3', '-lopus', '-l:libvpx.a', '-l:libdav1d.a', '-l:libzstd.a', '-l:libstdc++.a', '-l:libwinpthread.a']   # Vulkan back end; libvpx static (movies); Media Foundation (H.264 movies, h264_win.c); libzstd static (resolution.c)
     VMA_INCLUDE = UCRT.parent / 'include' / 'vma'   # vk_mem_alloc.h; MSYS2 package vulkan-memory-allocator
 else:
     # -no-pie: the lifted modules' function tables (hundreds of thousands of pointers) need no load-time relocation.
@@ -140,7 +168,7 @@ def vma_include():
 
 
 # --toolchain: an llvm-mingw tree. The libraries, headers and DLLs MSYS2 supplies come from the deps directory instead.
-LLVM_LINK_LIBS = ['-lpsapi', '-lbcrypt', '-luser32', '-lgdi32', '-ldwmapi', '-limm32', '-lwinmm', '-lvulkan-1', '-lSDL3', '-lopus',
+LLVM_LINK_LIBS = ['-lpsapi', '-lbcrypt', '-luser32', '-lgdi32', '-ldwmapi', '-limm32', '-lwinmm', '-lmfplat', '-lmfuuid', '-lole32', '-lvulkan-1', '-lSDL3', '-lopus',
                   '-l:libvpx.a', '-l:libdav1d.a', '-l:libzstd.a', '-l:libc++.a', '-l:libc++abi.a', '-l:libunwind.a', '-l:libwinpthread.a']
 DEFAULT_DEPS = ROOT / 'toolchain' / 'deps-mingw'
 # Runtime sources compiled per install, not in the library: romfs.c includes romfs_config.h, patches.c and ov_zstd.c
@@ -153,7 +181,7 @@ WINDRES = UCRT / 'windres.exe'   # runtime/totk.rc: the manifest of totk.exe
 TOOLCHAIN_BIN = None   # llvm-mingw bin directory, set by main() for --toolchain
 DEPS = None            # the deps directory of an llvm-mingw build
 # tools/data/expected-<display version>.json for each build version name.
-DISPLAY_VERSIONS = {'v0': '1.0.0', 'v111': '1.1.1', 'v112': '1.1.2', 'v121': '1.2.1', 'v143': '1.4.3', 'mtf111': '1.1.1', 'mkw180': '1.8.0'}
+DISPLAY_VERSIONS = {'v0': '1.0.0', 'v111': '1.1.1', 'v112': '1.1.2', 'v121': '1.2.1', 'v143': '1.4.3', 'mtf111': '1.1.1', 'mkw180': '1.8.0', 'yoshi102': '1.0.2'}
 
 GiB = 1 << 30
 # Peak commit of one compile, 1.2.1 at -O1 (2026-10-20): 120-180 MiB per ~3 MiB chunk, 568 MiB for main_table.c
@@ -257,7 +285,7 @@ def other_os(name):
     stem = name.rsplit('.', 1)[0]
     if WIN:
         return stem.endswith('_sdl') or name == 'linux.c'
-    return stem.endswith('_win') or name in ('win32.c', 'mtf.rc', 'totk.rc')
+    return stem.endswith('_win') or name == 'win32.c' or name.endswith('.rc')
 
 
 def runtime_sources(skip=()):
@@ -275,7 +303,8 @@ def runtime_object(out, src):
     return out / 'obj' / 'runtime' / rel.with_suffix('.o')
 
 
-def module_glue(layout, linked, hashes, paths, version, title_id=0x040074a01bf12000, short_name='ns2', display_name='Universal NS2 Title'):
+def module_glue(layout, linked, hashes, paths, version, title_id=0x040074a01bf12000, short_name='ns2',
+                display_name='Universal NS2 Title', port_ver=None, display_ver=None):
     """C for build/<version>/modules.c: the layout table, the linked modules' function tables (dispatch.h), the
     expected ExeFS hashes, the game identity/version and the default game paths (host.h)."""
     out = [f'// Module glue written by tools/build_game.py; do not edit. {GENERATED_MARKER}',
@@ -301,14 +330,15 @@ def module_glue(layout, linked, hashes, paths, version, title_id=0x040074a01bf12
     out += ['};', f'const int rt_exefs_sha256_count = {len(hashes)};', '']
     for name in ('exefs', 'romfs', 'profile'):
         out.append(f'const char rt_default_{name}[] = {c_string(paths[name].as_posix())};')
-    if any(k in version.lower() for k in ('mtf', 'mkw', 'dkb', 'oot')):
+    if any(k in version.lower() for k in ('mtf', 'mkw', 'dkb', 'oot', 'yoshi', 'yatmb')):
         number = 0
     else:
         number = int(DISPLAY_VERSIONS[version].replace('.', '')) if version in DISPLAY_VERSIONS else 0   # 1.4.3 -> 143
-    disp_ver = DISPLAY_VERSIONS.get(version, '')
+    disp_ver = display_ver if display_ver else DISPLAY_VERSIONS.get(version, '')
+    p_ver = port_ver if port_ver else port_version()
     out += [f'const uint64_t rt_application_id = {title_id:#x}ull;',
             f'const int rt_game_version = {number};',
-            f'const char rt_port_version[] = {c_string(port_version())};',
+            f'const char rt_port_version[] = {c_string(p_ver)};',
             f'const char rt_game_display_version[] = {c_string(disp_ver)};',
             f'const char rt_game_short_name[] = {c_string(short_name)};',
             f'const char rt_game_display_name[] = {c_string(display_name)};', '']
@@ -322,7 +352,8 @@ def port_version():
     return version.splitlines()[0].strip() if version else 'Alpha 0.1.3'
 
 
-def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=None, make_lib=False, is_mtf=False):
+def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=None, make_lib=False, is_mtf=False,
+               short_name=None, wraps=()):
     """build.ninja text, and the object lists per module. With prebuilt the generated objects already exist in
     out/obj and are link inputs without a compile edge. runtime_lib: a prebuilt library replaces the runtime objects
     except INSTALL_SIDE. make_lib: build only that library, from the runtime objects except INSTALL_SIDE."""
@@ -357,6 +388,8 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
     if is_mtf and 'subsdk0' in mods:
         # Mario Tennis Fever: force internal frame lines (resolution.c __wrap_f_700205e8fc)
         ldflags.append('-Wl,--wrap,f_700205e8fc')
+    for sym in wraps:
+        ldflags.append(f'-Wl,--wrap,{sym}')
     map_stem = Path(EXE).stem if EXE else ('mtf' if is_mtf else 'totk')
     if WIN:
         ldflags += ['-Xlinker', f'"--Map=$builddir/{map_stem}.map"']
@@ -410,12 +443,12 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
     rt = []
     sources = runtime_sources(skip)
     if WIN:
-        want_rc = 'mtf.rc' if is_mtf else 'totk.rc'
+        want_rc = f'{short_name}.rc' if (short_name and (RUNTIME / f'{short_name}.rc').is_file()) else ('mtf.rc' if is_mtf else 'totk.rc')
         sources = [p for p in sources if p.suffix != '.rc' or p.name == want_rc]
     if make_lib:
-        sources = [p for p in sources if p.name not in INSTALL_SIDE]
+        sources = [p for p in sources if p.name not in INSTALL_SIDE and p.suffix != '.rc']
     elif runtime_lib:
-        sources = [p for p in sources if p.name in INSTALL_SIDE] + [out / 'modules.c']
+        sources = [p for p in sources if p.name in INSTALL_SIDE or p.suffix == '.rc'] + [out / 'modules.c']
     else:
         sources += [out / 'modules.c']
     for src in sources:
@@ -427,13 +460,19 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
         else:
             lines.append(f'build {ninja_path(o)}: cc_rt {ninja_path(src)}')
             if src.suffix == '.cpp':   # the Ampere lowering headers (runtime/third_party/eglantine) need C++20
-                lines.append(f'  rtflags = $rtflags -std=c++20 -I {cmd_path(RUNTIME / "third_party" / "eglantine")}')
+                lines.append(
+                    f'  rtflags = $rtflags -std=c++20'
+                    f' -I {cmd_path(RUNTIME / "third_party" / "eglantine")}'
+                    f' -I {cmd_path(RUNTIME / "third_party" / "fidelityfx")}'
+                    f' -I {cmd_path(RUNTIME / "third_party" / "fidelityfx" / "framegeneration" / "include")}'
+                    f' -I {cmd_path(RUNTIME / "third_party" / "xess" / "inc")}'
+                )
         rt.append(o)
     objs['runtime'] = rt
     every = [o for v in objs.values() for o in v]
     exe = out / EXE
     if make_lib:
-        exe = out / ('libmtfrt.a' if is_mtf else LIB_NAME)
+        exe = out / (f'lib{short_name}rt.a' if short_name else ('libmtfrt.a' if is_mtf else LIB_NAME))
         lines += ['', 'rule ar', f'  command = {cmd_arg(AR.as_posix())} rcs $out $in', '  description = AR $out', '', f'build {ninja_path(exe)}: ar ' + ' '.join(ninja_path(o) for o in every),
                   'build objects: phony ' + ' '.join(ninja_path(o) for o in every), f'default {ninja_path(exe)}', '']
         return '\n'.join(lines), objs, exe
@@ -833,10 +872,11 @@ def main():
         DEPS = (args.deps or DEFAULT_DEPS).resolve()
         dlls = sorted((DEPS / 'bin').glob('*.dll')) if WIN else []
     if DEPS and not WIN:
-        # A release (--deps): Opus, libvpx and zstd go into the executable, so it needs no more than libc, Vulkan and
-        # the libSDL3.so.0 beside it
-        for lib in ('opus', 'vpx', 'zstd'):
-            LINK_LIBS[LINK_LIBS.index(f'-l{lib}')] = f'-l:lib{lib}.a'
+        # A release (--deps): Opus, libvpx, dav1d and zstd go into the executable, so it needs no more than libc,
+        # Vulkan and the shared libs (libSDL3.so.0, optional FFmpeg H.264) beside it
+        for lib in ('opus', 'vpx', 'dav1d', 'zstd'):
+            if f'-l{lib}' in LINK_LIBS:
+                LINK_LIBS[LINK_LIBS.index(f'-l{lib}')] = f'-l:lib{lib}.a'
     if args.sysroot and not WIN:
         # Every compile and the link: the game then needs no newer glibc than the sysroot's (the Steam Runtime's)
         sysroot = ['--target=x86_64-linux-gnu', f'--sysroot={cmd_path(args.sysroot.resolve())}']
@@ -847,32 +887,47 @@ def main():
         if not tool.is_file():
             sys.exit(f'{tool} not found: install ' + ('MSYS2 UCRT64 clang, lld and ninja' if WIN else 'clang, lld and ninja')
                      + ' (docs/building.md)')
-    if not (gen / 'layout.json').is_file():
-        sys.exit(f'{gen / "layout.json"} not found: run the generator first')
-
-    layout = read_layout(gen)
-    names = [n for n, _, _ in layout]
-    wanted = args.modules.split(',') if args.modules else names
-    unknown = [m for m in wanted if m not in names]
-    if unknown:
-        sys.exit(f'unknown modules {unknown}; the layout has {names}')
-    linked = [m for m in names if m in wanted]
-    mods = {m: chunk_files(gen, m) for m in linked}
-
     cpus = os.cpu_count() or 1
     budget = min(MEM_BUDGET, int(total_ram() * 0.8))
     jobs = args.jobs or max(1, min(cpus, budget // JOB_MEM))
-    missing = [n for n in names if n not in hashes]
-    if missing:
-        sys.exit(f'{expected}: no exefs_sha256 for {missing}')
-    write_if_changed(out / 'modules.c', module_glue(layout, linked, hashes, paths, args.version, title_id, short_name, display_name))
-    if (paths['romfs'] / 'index.json').is_file():
-        count, size, dt = romfs_index.write(paths['romfs'], out)
-        print(f'romfs index: {count} files, {mib(size)}, {dt:.1f} s')
+    if args.make_runtime_lib:
+        # Runtime library holds no game-derived data: allow building without --gen / layout.json by writing a
+        # synthetic layout.h (MOD_MAIN_BASE + MOD_COUNT) when no generated layout.h is supplied.
+        if not (gen / 'layout.h').is_file():
+            write_if_changed(
+                out / 'layout.h',
+                '// Synthetic layout.h written by tools/build_game.py --make-runtime-lib; no game-derived data.\n'
+                '#pragma once\n'
+                '#define MOD_MAIN_BASE 0x7000000000ull\n'
+                '#define MOD_COUNT 16\n',
+            )
+            gen = out
+        linked, mods = [], {}
     else:
-        romfs_index.write_placeholder(out)
-        print(f'build_game: warning: no {paths["romfs"] / "index.json"}; {EXE} will have no RomFS', file=sys.stderr)
-    copy_romfs_patches(args.version, out)
+        if not (gen / 'layout.json').is_file():
+            sys.exit(f'{gen / "layout.json"} not found: run the generator first')
+
+        layout = read_layout(gen)
+        names = [n for n, _, _ in layout]
+        wanted = args.modules.split(',') if args.modules else names
+        unknown = [m for m in wanted if m not in names]
+        if unknown:
+            sys.exit(f'unknown modules {unknown}; the layout has {names}')
+        linked = [m for m in names if m in wanted]
+        mods = {m: chunk_files(gen, m) for m in linked}
+
+        missing = [n for n in names if n not in hashes]
+        if missing:
+            sys.exit(f'{expected}: no exefs_sha256 for {missing}')
+        write_if_changed(out / 'modules.c', module_glue(layout, linked, hashes, paths, args.version, title_id, short_name,
+                         display_name, port_ver=exp_data.get('port_version'), display_ver=exp_data.get('display_version')))
+        if (paths['romfs'] / 'index.json').is_file():
+            count, size, dt = romfs_index.write(paths['romfs'], out)
+            print(f'romfs index: {count} files, {mib(size)}, {dt:.1f} s')
+        else:
+            romfs_index.write_placeholder(out)
+            print(f'build_game: warning: no {paths["romfs"] / "index.json"}; {EXE} will have no RomFS', file=sys.stderr)
+        copy_romfs_patches(args.version, out)
     global RUNTIME
     RUNTIME = (args.runtime or RUNTIME).resolve()
     stale = stale_shaders(RUNTIME)
@@ -905,7 +960,8 @@ def main():
     if runtime_lib and not runtime_lib.is_file():
         sys.exit(f'{runtime_lib} not found: build it with --make-runtime-lib')
     text, objs, exe = ninja_file(gen, out, mods, jobs, skip, pairs is not None, runtime_lib,
-                                 args.make_runtime_lib, is_mtf=is_mtf)
+                                 args.make_runtime_lib, is_mtf=is_mtf, short_name=short_name,
+                                 wraps=exp_data.get('wraps', ()))
     write_if_changed(out / 'build.ninja', text)
 
     env = dict(os.environ)
@@ -938,6 +994,34 @@ def main():
         return
     for dll in dlls:   # dynamic SDL3 (zlib) and its libiconv (LGPL, unmodified DLL), found next to the exe
         shutil.copy2(dll, exe.parent / dll.name)
+    if not WIN:
+        try:
+            exe.chmod(exe.stat().st_mode | 0o755)
+        except OSError:
+            pass
+        # Copy bundled Linux shared libraries (libSDL3.so.0, optional FFmpeg H.264 libs) next to the executable
+        # so $ORIGIN rpath resolves them cleanly without relying on host distro versions.
+        so_dirs = []
+        if DEPS:
+            so_dirs.extend([DEPS / 'lib', DEPS / 'bin'])
+        so_dirs.append(ROOT / 'bin')
+        copied_sos = set()
+        for sdir in so_dirs:
+            if not sdir.is_dir():
+                continue
+            for pat in ('libSDL3.so.0', 'libavcodec.so.*', 'libavutil.so.*'):
+                for cand in sorted(sdir.glob(pat)):
+                    if cand.name != 'libSDL3.so.0':
+                        parts = cand.name.split('.')
+                        if len(parts) != 3 or not parts[2].isdigit():
+                            continue
+                    if cand.name in copied_sos or not cand.is_file():
+                        continue
+                    dst_so = exe.parent / cand.name
+                    target = cand.resolve() if cand.is_symlink() else cand
+                    if target.is_file():
+                        shutil.copy2(target, dst_so)
+                        copied_sos.add(cand.name)
     xlate_ext = '.exe' if WIN else ''
     xlate_src = next(
         (cand for d in (ROOT / 'build' / 'xlate', ROOT / 'bin')
@@ -947,10 +1031,15 @@ def main():
     )
     if xlate_src:
         xlate_id = xlate_src.with_suffix('.id')
-        stems = ('ns2_xlate',) if is_mtf else ('ns2_xlate', 'totk_xlate')
+        stems = ('ns2_xlate', 'totk_xlate') if (not short_name or short_name == 'totk') else ('ns2_xlate',)
         for stem in stems:
             dst_xlate = exe.parent / f'{stem}{xlate_ext}'
             shutil.copy2(xlate_src, dst_xlate)
+            if not WIN:
+                try:
+                    dst_xlate.chmod(dst_xlate.stat().st_mode | 0o755)
+                except OSError:
+                    pass
             if xlate_id.is_file():
                 shutil.copy2(xlate_id, dst_xlate.with_suffix('.id'))
     for font_asset in ('Roboto-Medium.ttf', 'LICENSE-Roboto.txt'):

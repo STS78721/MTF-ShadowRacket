@@ -994,6 +994,39 @@ void nvn_cmd_copy_tex_blit(NVNcommandBuffer *cmd, const NVNtexture *src, const N
     o->dr = (NVNcopyRegion){dx, dy, 0, dw, dh, 1};
     o->flags = NVN_COPY_FLAGS_LINEAR_FILTER_BIT;
 }
+void nvn_cmd_eval_dlss(NVNcommandBuffer *cmd, const NVNtexture *in_color, const NVNtextureView *in_v,
+                       const NVNtexture *out_color, const NVNtextureView *out_v,
+                       const NVNtexture *depth, const NVNtexture *mv,
+                       const NVNtexture *exposure, const NVNtexture *bias,
+                       uint32_t in_x, uint32_t in_y, uint32_t in_w, uint32_t in_h,
+                       uint32_t out_x, uint32_t out_y, uint32_t out_w, uint32_t out_h,
+                       uint32_t flags, float jx, float jy, float mvx, float mvy, float pre_exp, uint8_t reset) {
+    if (!cmd || !in_color || !out_color) return;
+    if (((const tex_t *)in_color)->magic != NVN_TEX_MAGIC || ((const tex_t *)out_color)->magic != NVN_TEX_MAGIC) return;
+    const tex_t *s = tex_pin(in_color), *d = tex_pin(out_color);
+    if (!s || !d) return;
+    const tex_t *dep = (depth && ((const tex_t *)depth)->magic == NVN_TEX_MAGIC) ? tex_pin(depth) : NULL;
+    const tex_t *mvt = (mv && ((const tex_t *)mv)->magic == NVN_TEX_MAGIC) ? tex_pin(mv) : NULL;
+    const tex_t *expt = (exposure && ((const tex_t *)exposure)->magic == NVN_TEX_MAGIC) ? tex_pin(exposure) : NULL;
+    const tex_t *biast = (bias && ((const tex_t *)bias)->magic == NVN_TEX_MAGIC) ? tex_pin(bias) : NULL;
+    p_eval_dlss *o = REC((cmd_t *)cmd, OP_EVAL_DLSS, p_eval_dlss);
+    memset(o, 0, sizeof *o);
+    o->in_color = s;
+    o->out_color = d;
+    o->depth = dep;
+    o->mv = mvt;
+    o->exposure = expt;
+    o->bias = biast;
+    copy_view(&o->in_v, &o->has_in_v, in_v);
+    copy_view(&o->out_v, &o->has_out_v, out_v);
+    o->in_x = in_x; o->in_y = in_y; o->in_w = in_w; o->in_h = in_h;
+    o->out_x = out_x; o->out_y = out_y; o->out_w = out_w; o->out_h = out_h;
+    o->flags = flags;
+    o->jitter_x = jx; o->jitter_y = jy;
+    o->mv_scale_x = mvx; o->mv_scale_y = mvy;
+    o->pre_exposure = pre_exp;
+    o->history_reset = reset;
+}
 // void nvnCommandBufferSetCopyRowStride(NVNcommandBuffer *cmd, ptrdiff_t stride)
 NVN_API(nvnCommandBufferSetCopyRowStride) { REC(cmd_of(c), OP_COPY_STRIDE, p_copy_stride)->stride = (int64_t)arg_x(c, 1); }
 // void nvnCommandBufferSetBlendColor(NVNcommandBuffer *cmd, const float *rgba)
@@ -1005,6 +1038,12 @@ NVN_API(nvnCommandBufferWaitSync) {
     cmd_t *o = cmd_of(c);
     REC(o, OP_WAIT_SYNC, p_wait_sync)->sync = arg_p(c, 1);
     hw_fix(o, 0);   // the SDK records a CPU control entry here; GPU wait commands are emitted at submit
+}
+// void nvnCommandBufferFenceSync(NVNcommandBuffer *cmd, NVNsync *sync, NVNsyncCondition condition, int flags)
+NVN_API(nvnCommandBufferFenceSync) {
+    cmd_t *o = cmd_of(c);
+    REC(o, OP_FENCE_SYNC, p_fence_sync)->sync = arg_p(c, 1);
+    hw_fix(o, 0);
 }
 // Commands without an effect on this replay (hle_nvn.c g_nops). WaitEvent still relies on in-order replay; shader
 // scratch memory and the tessellation patch size have no host counterpart the replay needs.
@@ -1076,6 +1115,37 @@ static void wait_submission(const uint64_t *handles, int n) {
     // fence_done/fence_wait include completion callbacks, unlike the raw Vulkan timeline.
     if (b->fence_done() < target && !b->fence_wait(target, UINT64_MAX))
         rt_fatal("nvn: CommandBufferWaitSync could not reach producer fence %llu", (unsigned long long)target);
+}
+
+static void fence_syncs_walk(const uint8_t *p, uint64_t fence, int depth) {
+    for (;;) {
+        op_hdr h;
+        memcpy(&h, p, sizeof h);
+        if (h.size < 8 || (h.size & 7) || h.op >= OP_COUNT_)
+            rt_fatal("nvn: corrupt recording at %p while fencing syncs (op %u size %u)", (const void *)p, h.op, h.size);
+        if (h.op == OP_END) return;
+        if (h.op == OP_JUMP) {
+            memcpy(&p, p + 8, 8);
+            continue;
+        }
+        if (h.op == OP_CALL) {
+            uint64_t called;
+            memcpy(&called, p + 8, 8);
+            if (depth >= 16) rt_fatal("nvn: FenceSync submission: call depth over 16");
+            fence_syncs_walk((const uint8_t *)(uintptr_t)called, fence, depth + 1);
+        } else if (h.op == OP_FENCE_SYNC) {
+            sync_t *s = ((const p_fence_sync *)(const void *)(p + 8))->sync;
+            if (s && s->magic == MAGIC('S', 'Y', 'N', 'C')) {
+                s->fence = fence;
+                __atomic_store_n(&s->fenced, 1u, __ATOMIC_RELEASE);
+            }
+        }
+        p += h.size;
+    }
+}
+
+void nvn_submit_fence_syncs(const uint64_t *handles, int n, uint64_t fence) {
+    for (int i = 0; i < n; i++) fence_syncs_walk((const uint8_t *)(uintptr_t)handles[i], fence, 0);
 }
 
 static int resolve_deferred(const uint8_t *p, int depth) {   // returns the number of deferred binds and pushes
@@ -1190,7 +1260,7 @@ const char *nvn_op_name(uint32_t op) {
         "DRAW_IDX", "DISPATCH", "BARRIER", "SET_TEX_POOL", "SET_SAMP_POOL", "COPY_B2T", "COPY_STRIDE", "BLEND_COLOR",
         "COPY_T2B", "BIND_IMG", "COPY_T2T", "RESET_COUNTER", "CLEAR_TEX", "DEPTH_CLAMP", "RENDER_ENABLE",
         "RASTER_DISCARD", "RENDER_COND", "PRIM_RESTART", "DRAW_IDX_IND", "DISPATCH_IND", "CLEAR_BUF", "PUSH_CONST", "WAIT_SYNC",
-        "DRAW_IDX_IND_COUNT", "SET_PATCH_SIZE",
+        "DRAW_IDX_IND_COUNT", "SET_PATCH_SIZE", "FENCE_SYNC", "EVAL_DLSS",
     };
     _Static_assert(sizeof names / sizeof *names == OP_COUNT_, "one name per op");
     return op < OP_COUNT_ ? names[op] : "?";
