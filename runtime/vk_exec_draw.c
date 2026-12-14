@@ -40,7 +40,7 @@ static const uint32_t (*c0_push)[NVN2_ROOT_WORDS];
 #define MAX_DESC 1024
 #define CHUNK_BYTES (4u << 20)
 #define ZERO_BYTES 1048576u   // 1 MiB dummy buffer (was 64 KiB) to safely absorb unbacked/out-of-bounds GPU buffer stores
-#define SUPPORT_BYTES 1408u   // Ryujinx SupportBuffer (std140): alpha_test, is_bgra[8], viewport_inverse, viewport_size, ...
+#define SUPPORT_BYTES 1664u   // Ryujinx SupportBuffer (std140, 1408B) + 16x vec4 oversized-viewport clip-space remap (+256B)
 #define NVN_STAGE_VS 0
 #define NVN_STAGE_FS 1
 #define NVN_STAGE_GS 2
@@ -126,6 +126,8 @@ static struct {
     int vb_valid;
     uint8_t support[SUPPORT_BYTES];      // last support buffer and where it lives
     float sup_in[3];                     // the support_fill arguments it was filled from
+    uint32_t sup_remap_mask;             // ex->vp_remap_mask baked into support+1408
+    float sup_remap[16][4];              // ex->vp_remap baked into support+1408 (when sup_remap_mask != 0)
     VkBuffer sup_buf;
     VkDeviceSize sup_off;
     int sup_valid;
@@ -479,6 +481,67 @@ static const VkFormat tex_format[40] = {
     VK_FORMAT_R16G16B16A16_SINT, VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_SINT,
     VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_UINT_PACK32, VK_FORMAT_B10G11R11_UFLOAT_PACK32};
 static struct { int used, di; VkFormat fmt; VkImage image; VmaAllocation alloc; VkImageView view, sview; } SD[48];
+static struct { int used; VkImage image; VmaAllocation alloc; VkImageView view; } SHD[DV_COUNT];
+
+// 1x1 D32_SFLOAT depth stand-in cleared to 1.0 for shadow-comparison slots (r->type & 0x400) that are unbound or
+// hold a non-depth color image lacking SAMPLED_IMAGE_DEPTH_COMPARISON_BIT (e.g. MTF RG16_UNORM -> VUID-06479).
+static VkImageView shadow_dummy(int di) {
+    if (di < 0 || di >= DV_COUNT || dinfo[di].t == VK_IMAGE_TYPE_3D || dinfo[di].s != VK_SAMPLE_COUNT_1_BIT)
+        return Z.img[di].view;
+    if (SHD[di].used) return SHD[di].view;
+    VkCtx *c = vk_ctx();
+    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = dinfo[di].f, .imageType = dinfo[di].t,
+                            .format = VK_FORMAT_D32_SFLOAT, .extent = {1, 1, 1}, .mipLevels = 1,
+                            .arrayLayers = dinfo[di].layers, .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+    VmaAllocationCreateInfo ia = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    if (vmaCreateImage(c->vma, &ii, &ia, &SHD[di].image, &SHD[di].alloc, NULL) != VK_SUCCESS) return Z.img[di].view;
+    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = SHD[di].image,
+                                .viewType = dinfo[di].vt, .format = VK_FORMAT_D32_SFLOAT,
+                                .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, dinfo[di].layers}};
+    if (vkCreateImageView(c->device, &vi, NULL, &SHD[di].view) != VK_SUCCESS) {
+        vmaDestroyImage(c->vma, SHD[di].image, SHD[di].alloc);
+        return Z.img[di].view;
+    }
+    VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, dinfo[di].layers};
+    VkImageMemoryBarrier2 bar1 = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                  .dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                  .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                  .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                  .image = SHD[di].image, .subresourceRange = sr};
+    VkImageMemoryBarrier2 bar2 = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                  .srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                  .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                                  .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                  .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                  .image = SHD[di].image, .subresourceRange = sr};
+    VkClearDepthStencilValue clr = {1.0f, 0};
+    VkCommandBuffer cb = vk_upload_begin();
+    VkDependencyInfo d1 = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &bar1};
+    VkDependencyInfo d2 = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &bar2};
+    vkCmdPipelineBarrier2(cb, &d1);
+    vkCmdClearDepthStencilImage(cb, SHD[di].image, VK_IMAGE_LAYOUT_GENERAL, &clr, 1, &sr);
+    vkCmdPipelineBarrier2(cb, &d2);
+    vk_upload_end();
+    SHD[di].used = 1;
+    return SHD[di].view;
+}
+
+static int fmt_depth_compare_ok(VkFormat fmt) {
+    static struct { VkFormat fmt; int ok; } cache[16];
+    static int ncache;
+    for (int i = 0; i < ncache; i++)
+        if (cache[i].fmt == fmt) return cache[i].ok;
+    VkCtx *c = vk_ctx();
+    VkFormatProperties3 fp3 = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+    VkFormatProperties2 fp2 = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &fp3};
+    vkGetPhysicalDeviceFormatProperties2(c->phys, fmt, &fp2);
+    int ok = (fp3.optimalTilingFeatures & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT) != 0;
+    if (ncache < 16) cache[ncache].fmt = fmt, cache[ncache].ok = ok, ncache++;
+    return ok;
+}
 
 static VkImageView storage_dummy(int di, int code) {
     VkFormat fmt = code > 0 && code < 40 ? tex_format[code] : VK_FORMAT_R8G8B8A8_UNORM;
@@ -619,6 +682,12 @@ void vk_exec_draw_shutdown(void) {
         vmaDestroyImage(c->vma, SD[i].image, SD[i].alloc);
     }
     memset(SD, 0, sizeof SD);
+    for (int i = 0; i < DV_COUNT; i++) {
+        if (!SHD[i].used) continue;
+        vkDestroyImageView(c->device, SHD[i].view, NULL);
+        vmaDestroyImage(c->vma, SHD[i].image, SHD[i].alloc);
+    }
+    memset(SHD, 0, sizeof SHD);
     for (int i = 0; i < 32 && BD[i].used; i++) vkDestroyBufferView(c->device, BD[i].view, NULL);
     memset(BD, 0, sizeof BD);
     plat_mutex_lock(&bview_lock);
@@ -2190,10 +2259,16 @@ static void tex_info_full(VkExec *ex, const GfxShaderRes *r, uint64_t h, int sto
                        img->gpu_owned ? " rendered" : "", sh_mode, sh_func);
             }
         }
+        if (!storage && img && (r->type & 0x400) && !(img->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+            img->format != VK_FORMAT_R32_SFLOAT && img->format != VK_FORMAT_R16_UNORM &&
+            !fmt_depth_compare_ok(img->format)) {
+            view = VK_NULL_HANDLE;
+            *image = VK_NULL_HANDLE;
+        }
     }
     if (!view) {
         int di = dummy_index(res_view_type(r->type), ms);
-        view = storage ? storage_dummy(di, r->format) : Z.img[di].view;
+        view = storage ? storage_dummy(di, r->format) : (r->type & 0x400) ? shadow_dummy(di) : Z.img[di].view;
         layout = VK_IMAGE_LAYOUT_GENERAL;
         *image = VK_NULL_HANDLE;
     }
@@ -2410,7 +2485,7 @@ static void support_in(const VkExec *ex, float in[3]) {   // what support_fill r
     in[2] = ex->point_size > 0 ? ex->point_size : 1.0f;
 }
 
-static void support_fill(uint8_t *b, float w, float h, float point_size) {
+static void support_fill(uint8_t *b, float w, float h, float point_size, uint32_t remap_mask, const float remap[16][4]) {
     memset(b, 0, SUPPORT_BYTES);
     float inv[4] = {w > 0 ? 2.0f / w : 0, h > 0 ? 2.0f / h : 0, 0, 0}, size[4] = {w, h, 0, 0};
     memcpy(b + 144, inv, 16);
@@ -2418,6 +2493,12 @@ static void support_fill(uint8_t *b, float w, float h, float point_size) {
     const float one = 1.0f;
     memcpy(b + 1392, &point_size, 4);   // point_size (translator patch 0008): vertex shaders that write none output it
     for (int i = 0; i < 73; i++) memcpy(b + 192 + 16 * i, &one, 4);   // render scale 1: the host renders at guest size
+    if (remap_mask) {
+        memcpy(b + 1408, remap, 16 * 16);
+    } else {
+        static const float id[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+        for (int i = 0; i < 16; i++) memcpy(b + 1408 + 16 * i, id, 16);
+    }
 }
 
 // TOTK_BIND_STATS=1: bindings and descriptors per draw of each stage (Task 2.2's choice of the pushed stage), and how
@@ -2612,7 +2693,8 @@ static int bind_sig(const VkExec *ex, const VkPipeInfo *info) {
         uint32_t ps;
         memcpy(&a, in, 8), memcpy(&ps, &in[2], 4);
         PUT(a);
-        PUT(ps);
+        PUT((uint64_t)ex->vp_remap_mask << 32 | ps);
+        PUT(ex->vp_remap_mask ? nvn_hm_hash(ex->vp_remap, sizeof ex->vp_remap) : 0ull);
     }
     if (l->c0) PUT(c0_binst);
     for (int i = 0; i < l->np; i++)
@@ -2697,10 +2779,14 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
         if (b->kind == VK_PIPE_SUPPORT) {
             float in[3];
             support_in(ex, in);
-            if (!B.sup_valid || memcmp(in, B.sup_in, sizeof in)) {   // support_fill reads only these
+            int remap_diff = ex->vp_remap_mask != B.sup_remap_mask ||
+                             (ex->vp_remap_mask && memcmp(ex->vp_remap, B.sup_remap, sizeof B.sup_remap));
+            if (!B.sup_valid || memcmp(in, B.sup_in, sizeof in) || remap_diff) {   // support_fill reads only these
                 uint8_t tmp[SUPPORT_BYTES];
-                support_fill(tmp, in[0], in[1], in[2]);
+                support_fill(tmp, in[0], in[1], in[2], ex->vp_remap_mask, ex->vp_remap);
                 memcpy(B.sup_in, in, sizeof in);
+                B.sup_remap_mask = ex->vp_remap_mask;
+                if (ex->vp_remap_mask) memcpy(B.sup_remap, ex->vp_remap, sizeof B.sup_remap);
                 if (!B.sup_valid || memcmp(tmp, B.support, SUPPORT_BYTES)) {   // a new buffer only when the contents changed
                     VkBuffer sb;
                     VkDeviceSize so;
@@ -2891,40 +2977,82 @@ static void clamp_viewport_xywh(float *x, float *y, float *w, float *h, const Vk
     if (!(*h >= 1.0f)) *h = 1.0f;
 }
 
+// Prepare Vulkan viewports and per-viewport clip-space remap for any NVN viewport exceeding Vulkan's
+// maxViewportDimensions (32768 NVIDIA / 16384 AMD & Intel) or viewportBoundsRange. Switch 2 / Tegra hardware
+// supports arbitrary float viewport scale+offset without clamping (e.g. MTF zooms Cascade 0 to ~54000x61000 px);
+// emulating oversized viewports in clip space over a safe (0, 0, pass_w, pass_h) viewport preserves exact
+// pixel coordinates and depth derivatives on every GPU vendor.
+static void update_vp_remap(VkExec *ex) {
+    const VkPhysicalDeviceLimits *lim = &vk_ctx()->props.limits;
+    int flip = !nvn_viewport_y_negate();
+    static int logged_flip;
+    if (!logged_flip) {
+        logged_flip = 1;
+        rt_log("vk: viewport Y flip %s (origin %s, swizzle Y %s)", flip ? "on" : "off",
+               nvn_window_origin_upper() ? "upper-left" : "lower-left",
+               nvn_viewport_y_negate() ? "NEGATIVE_Y" : "+Y");
+    }
+    uint32_t max_vp = lim->maxViewports;
+    if (max_vp > 16) max_vp = 16;
+    if (max_vp < 1) max_vp = 1;
+    float max_w = (float)lim->maxViewportDimensions[0], max_h = (float)lim->maxViewportDimensions[1];
+    float bmin = lim->viewportBoundsRange[0], bmax = lim->viewportBoundsRange[1];
+    uint32_t rmask = 0;
+    for (uint32_t i = 0; i < max_vp; i++) {
+        float x = 0, y = 0, w = (float)ex->pass_w, h = (float)ex->pass_h;
+        if (ex->has_vp) {
+            int src = (ex->vp[i][2] > 0.0f || ex->vp[i][3] > 0.0f) ? (int)i : 0;
+            x = ex->vp[src][0], y = ex->vp[src][1], w = ex->vp[src][2], h = ex->vp[src][3];
+        }
+        int fits = (w >= 1.0f && h >= 1.0f && w <= max_w && h <= max_h &&
+                    x >= bmin && x <= bmax - 1.0f && x + w <= bmax &&
+                    y >= bmin && y <= bmax - 1.0f && y + h <= bmax &&
+                    (!flip || ((y + h) - h >= bmin)));
+        if (fits) {
+            ex->vp_remap[i][0] = 1.0f, ex->vp_remap[i][1] = 1.0f;
+            ex->vp_remap[i][2] = 0.0f, ex->vp_remap[i][3] = 0.0f;
+            ex->vp_vs[i] = flip ? (VkViewport){x, y + h, w, -h, ex->depth_range[0], ex->depth_range[1]}
+                                : (VkViewport){x, y, w, h, ex->depth_range[0], ex->depth_range[1]};
+        } else if (w >= 1.0f && h >= 1.0f && isfinite(x) && isfinite(y) && isfinite(w) && isfinite(h) &&
+                   ex->pass_w > 0 && ex->pass_h > 0) {
+            float sw = (float)ex->pass_w, sh = (float)ex->pass_h;
+            if (sw > max_w) sw = max_w;
+            if (sh > max_h) sh = max_h;
+            rmask |= (1u << i);
+            ex->vp_remap[i][0] = w / sw;
+            ex->vp_remap[i][1] = h / sh;
+            ex->vp_remap[i][2] = (2.0f * x + w - sw) / sw;
+            ex->vp_remap[i][3] = flip ? -(2.0f * y + h - sh) / sh : (2.0f * y + h - sh) / sh;
+            ex->vp_vs[i] = flip ? (VkViewport){0.0f, sh, sw, -sh, ex->depth_range[0], ex->depth_range[1]}
+                                : (VkViewport){0.0f, 0.0f, sw, sh, ex->depth_range[0], ex->depth_range[1]};
+            static int logged_remap;
+            if (!logged_remap) {
+                logged_remap = 1;
+                rt_log("vk: oversized viewport (%.1f,%.1f %.1fx%.1f > limit %ux%u) emulated via clip-space remap into %.0fx%.0f",
+                       x, y, w, h, lim->maxViewportDimensions[0], lim->maxViewportDimensions[1], sw, sh);
+            }
+        } else {
+            clamp_viewport_xywh(&x, &y, &w, &h, lim);
+            ex->vp_remap[i][0] = 1.0f, ex->vp_remap[i][1] = 1.0f;
+            ex->vp_remap[i][2] = 0.0f, ex->vp_remap[i][3] = 0.0f;
+            ex->vp_vs[i] = flip ? (VkViewport){x, y + h, w, -h, ex->depth_range[0], ex->depth_range[1]}
+                                : (VkViewport){x, y, w, h, ex->depth_range[0], ex->depth_range[1]};
+        }
+    }
+    for (uint32_t i = max_vp; i < 16; i++) {
+        ex->vp_remap[i][0] = 1.0f, ex->vp_remap[i][1] = 1.0f;
+        ex->vp_remap[i][2] = 0.0f, ex->vp_remap[i][3] = 0.0f;
+    }
+    ex->vp_remap_mask = rmask;
+    ex->vp_count = max_vp;
+    ex->vp_flip_cached = flip;
+}
+
 static void record_fixed(VkExec *ex) {
     VkCommandBuffer cb = ex->cb;
     if (ex->dirty & VK_EXEC_DIRTY_VIEWPORT) {
-        const VkPhysicalDeviceLimits *lim = &vk_ctx()->props.limits;
-        // NVN→Vulkan always uses a negative-height viewport here (TotK/MTF), even after SetWindowOriginMode(UPPER_LEFT):
-        // dropping that flip inverted the practice court. Orchid's Maxwell path flips on lower-left XOR NEGATIVE_Y;
-        // for the NVN API we keep the baseline flip and only toggle it when viewport 0 swizzle Y is NEGATIVE_Y
-        // (SetViewportSwizzles — MTF sets these after user-select). Same rule for colour and shadow passes.
-        int flip = !nvn_viewport_y_negate();
-        static int logged_flip;
-        if (!logged_flip) {
-            logged_flip = 1;
-            rt_log("vk: viewport Y flip %s (origin %s, swizzle Y %s)", flip ? "on" : "off",
-                   nvn_window_origin_upper() ? "upper-left" : "lower-left",
-                   nvn_viewport_y_negate() ? "NEGATIVE_Y" : "+Y");
-        }
-        // MTF cascade GS writes ViewportIndex 0..15 (Orchid layer_viewport_relative). Vulkan requires
-        // viewportCount > index; bind Maxwell's full set, duplicating viewport 0 into unset slots.
-        uint32_t max_vp = lim->maxViewports;
-        if (max_vp > 16) max_vp = 16;
-        if (max_vp < 1) max_vp = 1;
-        uint32_t n = max_vp;
-        VkViewport vs[16];
-        for (uint32_t i = 0; i < n; i++) {
-            float x = 0, y = 0, w = (float)ex->pass_w, h = (float)ex->pass_h;
-            if (ex->has_vp) {
-                int src = (ex->vp[i][2] > 0.0f || ex->vp[i][3] > 0.0f) ? (int)i : 0;
-                x = ex->vp[src][0], y = ex->vp[src][1], w = ex->vp[src][2], h = ex->vp[src][3];
-            }
-            clamp_viewport_xywh(&x, &y, &w, &h, lim);
-            vs[i] = flip ? (VkViewport){x, y + h, w, -h, ex->depth_range[0], ex->depth_range[1]}
-                         : (VkViewport){x, y, w, h, ex->depth_range[0], ex->depth_range[1]};
-        }
-        vkCmdSetViewportWithCount(cb, n, vs);
+        update_vp_remap(ex);
+        vkCmdSetViewportWithCount(cb, ex->vp_count, ex->vp_vs);
         ex->recorded++;
     }
     if (ex->dirty & VK_EXEC_DIRTY_SCISSOR) {
@@ -3465,8 +3593,9 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     static uint64_t oneshot_frame;
     static uint64_t oneshot_left_ns;
     int oneshot = -1, skip = pipe_skip_mode();   // -1: not looked up
+    int fs_tile_wait = skip < 2 && count <= 6 && (uint64_t)sc.extent.width * sc.extent.height * 4 >= (uint64_t)ex->pass_w * ex->pass_h;
     if (vs_wait || fs_wait || gs_wait || tcs_wait || tes_wait) {
-        if (!(oneshot = !vk_exec_targets_recent(ex, skip >= 1)))
+        if (!fs_tile_wait && !(oneshot = !vk_exec_targets_recent(ex, skip >= 1)))
             return perf_count(PERF_CNT_SHADER_SKIP), 0;   // skipped until ready
         uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
         if (f != oneshot_frame) oneshot_frame = f, oneshot_left_ns = 150000000;
@@ -3488,10 +3617,13 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
         (want_tcs && (!has_tcs || !tcs)) || (want_tes && (!has_tes || !tes))) return 0;
     if (!geometry_feedback_safe(ex, vs, gs)) return 0;
     uint32_t fbl = feedback_prepare(ex, fs);
+    if ((ex->dirty & VK_EXEC_DIRTY_VIEWPORT) || !ex->vp_count || ex->vp_flip_cached != !nvn_viewport_y_negate())
+        update_vp_remap(ex);
     VkPipeState s = ex->pipe;
     s.vs = vs, s.fs = fs, s.gs = gs, s.tcs = tcs, s.tes = tes;
     s.gs_passthrough = (uint8_t)(gs && gfx_shader_is_source_passthrough(gs));
     s.gs_prepared = (uint8_t)(gs && gfx_shader_is_prepared(gs));
+    s.vp_remap = (uint8_t)(ex->vp_remap_mask != 0);
     s.feedback = (uint8_t)((fbl & 0xff ? 1 : 0) | (fbl & 0x100 ? 2 : 0));
     s.prim = (uint8_t)prim;
     s.depth_minus_w = (uint8_t)(nvn_depth_minus_w() != 0);
@@ -3513,9 +3645,9 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
         wait_ms = (uint32_t)(oneshot_left_ns / 1000000);
         if (wait_ms > ONESHOT_WAIT_MS) wait_ms = ONESHOT_WAIT_MS;
         if (wait_ms) ot0 = kern_now_ns();
-    } else if (skip < 2 && count <= 6 && (uint64_t)sc.extent.width * sc.extent.height * 4 >= (uint64_t)ex->pass_w * ex->pass_h) {
+    } else if (fs_tile_wait || (skip < 2 && s.vp_remap)) {
         uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
-        if (f != wait_frame) wait_frame = f, wait_left_ns = 40000000;
+        if (f != wait_frame) wait_frame = f, wait_left_ns = 200000000;
         wait_ms = (uint32_t)(wait_left_ns / 1000000);
         if (wait_ms) t0 = kern_now_ns();
     }

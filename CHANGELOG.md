@@ -4,6 +4,20 @@ All notable changes to **SteelTemple MTF-ShadowRacket** (*Mario Tennis Fever* PC
 
 ---
 
+## [0.3.2] - 2026-12-14
+
+### All-Court Shadow & Flicker Fixes, Smooth 1440p VP9 Cutscene Playback (#5)
+
+- **Fixed All-Court Shadow Glitches, Flashing & Deferred Tile Dropouts (NVIDIA, AMD & Intel):**
+  - **Oversized Cascade-0 Shadow Viewport Clip-Space Remap (`runtime/vk_exec_draw.c`, `runtime/vk_pipeline.c`, `runtime/vk.h`, `runtime/vk_exec.h`):** *Mario Tennis Fever*'s dynamic Cascade-0 sun shadow viewport zooms past Vulkan's `maxViewportDimensions` / `viewportBoundsRange` (`54391×61388 px` vs `32768` on NVIDIA / `16384` on AMD & Intel), causing shadow cascades to snap and flicker across courts and character intros. The runtime now clamps the hardware viewport to the render-pass extent and applies an exact `{sx, sy, bx, by}` clip-space transform to `gl_Position` in both vertex/tessellation and multicast geometry shaders (`spirv_vp_remap`).
+  - **Zero Dark Deferred-Lighting Tile Dropouts (`runtime/vk_exec_draw.c`, `runtime/cfg.c`, `mtf.ini.example`):** Added a dedicated deferred-tile cold-pipeline wait path (`fs_tile_wait`) and changed the default `pipe_skip` policy from `fullscreen` to `any` so 6×4 screen-space deferred lighting tiles never drop for a frame during first-time court loads or intros.
+  - **Clean Shadow & Non-Shadow Sampler Compliance (`runtime/vk_texture.c`, `runtime/vk_exec_draw.c`):** Forced `compareEnable = VK_FALSE` on non-shadow sampler lookups (`s_nocmp`), guarded `NVN_COMPARE_FUNC_NEVER` shadow samplers, and bound a 1×1 `D32_SFLOAT` dummy depth image whenever an unbound or non-depth color slot aliases a depth-compare sampler (`0` Vulkan `VUID-06479` validation errors).
+- **Fixed 1440p VP9 Opening Cutscene Audio/Video Stuttering (fixes [#5](https://github.com/STS78721/MTF-ShadowRacket/issues/5)):**
+  - Optimized the host `libvpx` VP9 decoder (`runtime/ov_codec.c`) with SSE2-vectorized UV interleaving (`x86-64-v2` safe), contiguous `memcpy` NV12 plane reads, `O(1)` pointer-swap slot retention (eliminating `5.53 MB/frame` eager copies on `2560×1440` cutscenes), unlocked decode/interleave off the NV12 consumer mutex (`dec_mu`), and capped tile worker threads (`<= 6`) so VP9 decoding never starves Horizon OS audio or render threads.
+- **Upcoming:** Native game-engine camera and object motion vectors are in active development to replace present-stage optical flow for cleaner, lower-ghosting DLSS / DLSS-G / FSR 4 / FSR-FG / XeSS / XeSS-FG.
+
+---
+
 ## [0.3.1] - 2026-12-14
 
 ### PBR Metallic & Reflection-Probe Lighting Fix (#3), Zero-Wobble Frame Generation & Streamline External-Present Bridge (#4)

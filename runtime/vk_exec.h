@@ -71,6 +71,11 @@ typedef struct VkExec {
     // ---- fixed-function state (vk_exec.c keeps it; vk_exec_draw.c records it before draws)
     float vp[16][6];                     // OP_VIEWPORTS: x, y, w, h, near, far
     int has_vp;                          // a viewport was set; else the render area
+    uint32_t vp_remap_mask;              // bit i set when viewport i exceeded Vulkan limits and uses clip-space remap
+    uint32_t vp_count;                   // number of Vulkan viewports prepared in vp_vs[]
+    int vp_flip_cached;                  // viewport Y-flip value vp_vs/vp_remap were computed for
+    float vp_remap[16][4];               // per-viewport clip-space remap {sx, sy, bx, by} written to support_buffer+1408
+    VkViewport vp_vs[16];                // Vulkan viewports prepared by update_vp_remap()
     p_scissor scissor;                   // OP_SCISSOR (scissor 0)
     int has_scissor;                     // a scissor was set; else unbounded
     float depth_range[2];                // OP_DEPTH_RANGE: overrides the viewports' near and far

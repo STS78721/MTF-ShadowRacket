@@ -600,7 +600,7 @@ typedef struct VkPipeState {
     uint32_t vattr_hi[16];                 // OP_BIND_VATTR locations 16..31 (after legacy prefix so pipeline-keys.bin stays valid)
     const GfxShader *tcs, *tes;
     uint32_t patch_size;
-    uint8_t gs_passthrough, gs_prepared;
+    uint8_t gs_passthrough, gs_prepared, vp_remap;
 } VkPipeState;
 static inline uint32_t vk_pipe_vattr_word(const VkPipeState *s, int i) {
     return (unsigned)i < 16u ? s->vattr[i] : (unsigned)i < 32u ? s->vattr_hi[i - 16] : 0u;

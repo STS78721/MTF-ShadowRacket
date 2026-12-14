@@ -73,5 +73,5 @@ menu_theme = tennis
 [performance]
 # memory: auto (mirror on discrete GPUs, import on UMA/iGPUs)
 memory = auto
-pipe_skip = fullscreen
+pipe_skip = any
 pipe_prebuild = 1

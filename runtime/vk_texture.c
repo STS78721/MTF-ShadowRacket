@@ -87,8 +87,8 @@ typedef struct {
     view_t v;
     tex_t t;
 } TexSlot;
-typedef struct { samp_par p; VkSampler s, sp; uint8_t used; } SampSlot;   // s: vk_sampler_for(&p) once looked up; sp:
-                                                                           // its point-sampled form (vk_sampler_point_by_id_locked)
+typedef struct { samp_par p; VkSampler s, sp, s_nocmp; uint8_t used; } SampSlot;   // s: vk_sampler_for(&p); sp: point-sampled
+                                                                                   // non-compare; s_nocmp: linear non-compare
 enum { DESC_TEXTURE = 1, DESC_SAMPLER };
 typedef struct {
     uint32_t kind, serial;
@@ -2685,6 +2685,9 @@ VkSampler vk_sampler_for(const samp_par *s) {
 }
 
 // Samplers live until shutdown, so a slot keeps the one its parameters map to until it is registered again.
+// Non-shadow reads (OpImageSample*, !(r->type & 0x400)) must NEVER bind a compareEnable=VK_TRUE sampler
+// (VUID-vkCmdDraw-None-06479); Tegra ignores cmp_mode on non-DC TEX instructions, so games like MTF reuse the same
+// NVN sampler ID for both shadow PCF and VSM/color reads.
 VkSampler vk_sampler_by_id_locked(const dpool_ref *pool, int id) {
     VkCtx *c = vk_ctx();
     if (!c) return VK_NULL_HANDLE;
@@ -2692,8 +2695,17 @@ VkSampler vk_sampler_by_id_locked(const dpool_ref *pool, int id) {
     DescSlot *d = descriptor_slot(pool, id, 1u << 12, 0);
     if (d && d->kind == DESC_SAMPLER) {
         SampSlot *s = &d->u.sampler;
-        if (!s->s) s->s = sampler_for(c, &s->p);
-        v = s->s;
+        if (s->p.cmp_mode) {
+            if (!s->s_nocmp) {
+                samp_par k = s->p;
+                k.cmp_mode = 0;
+                s->s_nocmp = sampler_for(c, &k);
+            }
+            v = s->s_nocmp;
+        } else {
+            if (!s->s) s->s = sampler_for(c, &s->p);
+            v = s->s;
+        }
     }
     return v;
 }
@@ -2705,6 +2717,7 @@ VkSampler vk_sampler_point_by_id_locked(const dpool_ref *pool, int id) {
     SampSlot *s = &d->u.sampler;
     if (!s->sp) {
         samp_par k = s->p;
+        k.cmp_mode = 0;
         k.magf = NVN_MAG_FILTER_NEAREST;
         k.minf = k.minf == NVN_MIN_FILTER_LINEAR ? NVN_MIN_FILTER_NEAREST :
                  k.minf > NVN_MIN_FILTER_LINEAR ? NVN_MIN_FILTER_NEAREST_MIPMAP_NEAREST : k.minf;
@@ -2730,10 +2743,11 @@ VkSampler vk_sampler_shadow_by_id_locked(const dpool_ref *pool, int id, int *mod
         return s->s;
     }
     // The shader compares (resource type 0x400). Compare left off returns 0 on this driver, so every receiver
-    // is in shadow. The builder's func is kept: with near at -w and a 0..1 depth range, LESS is the lit test.
+    // is in shadow. Keep the builder's func except NVN_COMPARE_FUNC_NEVER (default on non-compare samplers), which
+    // would force every comparison to 0.0; with near at -w and a 0..1 depth range, LESS is the lit test.
     samp_par k = s->p;
     k.cmp_mode = 1;
-    if (k.cmp_func < NVN_COMPARE_FUNC_NEVER || k.cmp_func > NVN_COMPARE_FUNC_ALWAYS)
+    if (k.cmp_func <= NVN_COMPARE_FUNC_NEVER || k.cmp_func > NVN_COMPARE_FUNC_ALWAYS)
         k.cmp_func = NVN_COMPARE_FUNC_LESS;
     static int logged;
     if (!logged) {

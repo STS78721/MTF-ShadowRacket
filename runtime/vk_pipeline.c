@@ -1346,6 +1346,216 @@ static uint32_t *spirv_layer_from_viewport(const uint32_t *w, uint64_t n, uint64
     return o;
 }
 
+// Emulate oversized NVN viewports (w/h > maxViewportDimensions or outside viewportBoundsRange, e.g. MTF Cascade 0
+// ~54000x61000 px) in clip space by appending vec4 vp_remap[16] at offset 1408 of support_buffer (set 0, binding 0)
+// and transforming BuiltIn Position (x' = x*sx + w*bx, y' = y*sy + w*by) right before OpReturn (VS/TES) or
+// OpEmitVertex (GS, indexed by BuiltIn ViewportIndex & 15). Zero impact when s->vp_remap == 0.
+static uint32_t *spirv_vp_remap(const uint32_t *w, uint64_t n, int is_gs, uint64_t *out_n) {
+    enum {
+        OP_TYPE_ARRAY = 28, OP_TYPE_STRUCT = 30, OP_FUNCTION_END = 56, OP_LOAD = 61, OP_ACCESS_CHAIN = 65,
+        OP_MEMBER_DEC = 72, OP_COMP_CONSTRUCT = 80, OP_COMP_EXTRACT = 81, OP_FADD = 129, OP_FMUL = 133,
+        OP_BITWISE_AND = 199, OP_EMIT_VERTEX = 218, OP_RETURN = 253,
+        DEC_BLOCK = 2, DEC_ARRAY_STRIDE = 6, DEC_OFFSET = 35, SC_UNIFORM = 2,
+    };
+    if (n < 5) return NULL;
+    uint32_t bound = w[3];
+    if (bound < 4 || bound > (1u << 22)) return NULL;
+
+    uint32_t *ptr_sc = calloc(bound, 4);
+    uint32_t *ptr_pt = calloc(bound, 4);
+    uint32_t *var_pt = calloc(bound, 4);
+    uint32_t *var_sc = calloc(bound, 4);
+    uint32_t *v_bind = calloc(bound, 4);
+    uint32_t *v_set = calloc(bound, 4);
+    uint8_t *v_hbind = calloc(bound, 1);
+    uint8_t *has_pos_m = calloc(bound, 1);
+    uint32_t *pos_m_of = calloc(bound, 4);
+    uint8_t *is_pos_v = calloc(bound, 1);
+    uint8_t *is_vpi_v = calloc(bound, 1);
+    uint8_t *is_blk = calloc(bound, 1);
+    if (!ptr_sc || !ptr_pt || !var_pt || !var_sc || !v_bind || !v_set || !v_hbind ||
+        !has_pos_m || !pos_m_of || !is_pos_v || !is_vpi_v || !is_blk) {
+        free(ptr_sc); free(ptr_pt); free(var_pt); free(var_sc); free(v_bind); free(v_set);
+        free(v_hbind); free(has_pos_m); free(pos_m_of); free(is_pos_v); free(is_vpi_v); free(is_blk);
+        return NULL;
+    }
+
+    uint32_t ep_fn = 0, ty_f32 = 0, ty_u32 = 0, ty_i32 = 0, ty_v4f = 0;
+    uint32_t ty_ptr_uni_v4f = 0, ty_ptr_out_v4f = 0;
+    uint32_t cur_fn = 0, sites = 0, target_op = is_gs ? OP_EMIT_VERTEX : OP_RETURN;
+    int bad = 0;
+    for (uint64_t i = 5; i < n;) {
+        uint32_t op = w[i] & 0xffff, l = w[i] >> 16;
+        if (!l || i + l > n) { bad = 1; break; }
+        const uint32_t *a = w + i + 1;
+        if (op == SPV_OP_ENTRY_POINT && l >= 3 && !ep_fn) ep_fn = a[1];
+        else if (op == SPV_OP_DECORATE && l >= 3 && a[0] < bound) {
+            if (a[1] == DEC_BLOCK) is_blk[a[0]] = 1;
+            else if (a[1] == SPV_DEC_BINDING && l >= 4) v_hbind[a[0]] = 1, v_bind[a[0]] = a[2];
+            else if (a[1] == SPV_DEC_DESCRIPTOR_SET && l >= 4) v_set[a[0]] = a[2];
+            else if (a[1] == SPV_DEC_BUILTIN && l >= 4) {
+                if (a[2] == 0) is_pos_v[a[0]] = 1;
+                else if (a[2] == SPV_BUILTIN_VIEWPORT_INDEX) is_vpi_v[a[0]] = 1;
+            }
+        } else if (op == OP_MEMBER_DEC && l >= 5 && a[0] < bound) {
+            if (a[2] == SPV_DEC_BUILTIN && a[3] == 0) has_pos_m[a[0]] = 1, pos_m_of[a[0]] = a[1];
+        } else if (op == SPV_OP_TYPE_FLOAT && l >= 3 && a[0] < bound && a[1] == 32 && !ty_f32) ty_f32 = a[0];
+        else if (op == SPV_OP_TYPE_INT && l >= 4 && a[0] < bound && a[1] == 32) {
+            if (a[2] == 0 && !ty_u32) ty_u32 = a[0];
+            else if (a[2] == 1 && !ty_i32) ty_i32 = a[0];
+        } else if (op == SPV_OP_TYPE_VECTOR && l >= 4 && a[0] < bound && a[1] == ty_f32 && a[2] == 4 && !ty_v4f) ty_v4f = a[0];
+        else if (op == SPV_OP_TYPE_POINTER && l >= 4 && a[0] < bound) {
+            ptr_sc[a[0]] = a[1], ptr_pt[a[0]] = a[2];
+            if (a[2] == ty_v4f) {
+                if (a[1] == SC_UNIFORM && !ty_ptr_uni_v4f) ty_ptr_uni_v4f = a[0];
+                else if (a[1] == SPV_SC_OUTPUT && !ty_ptr_out_v4f) ty_ptr_out_v4f = a[0];
+            }
+        } else if (op == SPV_OP_VARIABLE && l >= 4 && a[1] < bound) {
+            var_pt[a[1]] = a[0], var_sc[a[1]] = a[2];
+        } else if (op == SPV_OP_FUNCTION && l >= 3) cur_fn = a[1];
+        else if (op == OP_FUNCTION_END) cur_fn = 0;
+        else if (cur_fn && cur_fn == ep_fn && op == target_op) sites++;
+        i += l;
+    }
+
+    uint32_t var_sup = 0, struct_sup = 0, sup_nmem = 0, sup_max_off = 0;
+    uint32_t pos_var = 0, pos_mem = 0, vp_idx_var = 0, vp_idx_ty = 0;
+    int pos_is_mem = 0;
+    if (!bad) {
+        for (uint32_t id = 1; id < bound; id++) {
+            if (var_sc[id] == SC_UNIFORM && v_hbind[id] && v_bind[id] == 0 && v_set[id] == 0 && var_pt[id] < bound) {
+                uint32_t st = ptr_pt[var_pt[id]];
+                if (st < bound && is_blk[st]) var_sup = id, struct_sup = st;
+            }
+            if (var_sc[id] == SPV_SC_OUTPUT && var_pt[id] < bound) {
+                uint32_t pt = ptr_pt[var_pt[id]];
+                if (is_pos_v[id] && pt == ty_v4f) pos_var = id, pos_is_mem = 0;
+                else if (pt < bound && has_pos_m[pt]) pos_var = id, pos_mem = pos_m_of[pt], pos_is_mem = 1;
+                if (is_gs && is_vpi_v[id] && (pt == ty_i32 || pt == ty_u32)) vp_idx_var = id, vp_idx_ty = pt;
+            }
+        }
+        if (struct_sup) {
+            for (uint64_t i = 5; i < n;) {
+                uint32_t op = w[i] & 0xffff, l = w[i] >> 16;
+                const uint32_t *a = w + i + 1;
+                if (op == OP_TYPE_STRUCT && l >= 2 && a[0] == struct_sup) sup_nmem = l - 2;
+                else if (op == OP_MEMBER_DEC && l >= 5 && a[0] == struct_sup && a[2] == DEC_OFFSET && a[3] > sup_max_off)
+                    sup_max_off = a[3];
+                i += l;
+            }
+        }
+    }
+
+    free(ptr_sc); free(ptr_pt); free(var_pt); free(var_sc); free(v_bind); free(v_set);
+    free(v_hbind); free(has_pos_m); free(pos_m_of); free(is_pos_v); free(is_vpi_v); free(is_blk);
+
+    if (bad || !ep_fn || !var_sup || !struct_sup || !sup_nmem || sup_max_off >= 1408 ||
+        !pos_var || !ty_f32 || !ty_v4f || !ty_u32 || !ty_i32 || !sites)
+        return NULL;
+
+    uint32_t nb = bound;
+    uint32_t c_u16 = nb++;
+    uint32_t ty_arr = nb++;
+    uint32_t c_sup_mem = nb++;
+    uint32_t c_i0 = nb++;
+    uint32_t c_pos_mem = pos_is_mem ? nb++ : 0;
+    uint32_t c_vpi15 = (is_gs && vp_idx_var) ? nb++ : 0;
+    int emit_puni = !ty_ptr_uni_v4f, emit_pout = !ty_ptr_out_v4f;
+    if (emit_puni) ty_ptr_uni_v4f = nb++;
+    if (emit_pout) ty_ptr_out_v4f = nb++;
+
+    // Reserve generous room: annotations (9) + types/consts (<=40) + struct +1 + per-site instructions (<=128 words/site).
+    uint64_t cap = n + 64u + (uint64_t)sites * 128u;
+    uint32_t *o = malloc(cap * 4);
+    if (!o) return NULL;
+    memcpy(o, w, 5 * 4);
+    uint64_t on = 5;
+    int dec_done = 0, struct_done = 0;
+    cur_fn = 0;
+
+    for (uint64_t i = 5; i < n;) {
+        uint32_t op = w[i] & 0xffff, l = w[i] >> 16;
+        const uint32_t *a = w + i + 1;
+        if (op == SPV_OP_FUNCTION && l >= 3) cur_fn = a[1];
+        else if (op == OP_FUNCTION_END) cur_fn = 0;
+
+        if (op == SPV_OP_DECORATE && l >= 3 && a[0] == struct_sup && a[1] == DEC_BLOCK && !dec_done) {
+            memcpy(o + on, w + i, l * 4); on += l;
+            o[on++] = 4u << 16 | SPV_OP_DECORATE; o[on++] = ty_arr; o[on++] = DEC_ARRAY_STRIDE; o[on++] = 16;
+            o[on++] = 5u << 16 | OP_MEMBER_DEC; o[on++] = struct_sup; o[on++] = sup_nmem; o[on++] = DEC_OFFSET; o[on++] = 1408;
+            dec_done = 1;
+        } else if (op == OP_TYPE_STRUCT && l >= 2 && a[0] == struct_sup && !struct_done) {
+            o[on++] = 4u << 16 | SPV_OP_CONSTANT; o[on++] = ty_u32; o[on++] = c_u16; o[on++] = 16;
+            o[on++] = 4u << 16 | OP_TYPE_ARRAY; o[on++] = ty_arr; o[on++] = ty_v4f; o[on++] = c_u16;
+            o[on++] = 4u << 16 | SPV_OP_CONSTANT; o[on++] = ty_i32; o[on++] = c_sup_mem; o[on++] = sup_nmem;
+            o[on++] = 4u << 16 | SPV_OP_CONSTANT; o[on++] = ty_i32; o[on++] = c_i0; o[on++] = 0;
+            if (pos_is_mem) { o[on++] = 4u << 16 | SPV_OP_CONSTANT; o[on++] = ty_i32; o[on++] = c_pos_mem; o[on++] = pos_mem; }
+            if (c_vpi15) { o[on++] = 4u << 16 | SPV_OP_CONSTANT; o[on++] = vp_idx_ty; o[on++] = c_vpi15; o[on++] = 15; }
+            if (emit_puni) { o[on++] = 4u << 16 | SPV_OP_TYPE_POINTER; o[on++] = ty_ptr_uni_v4f; o[on++] = SC_UNIFORM; o[on++] = ty_v4f; }
+            if (emit_pout) { o[on++] = 4u << 16 | SPV_OP_TYPE_POINTER; o[on++] = ty_ptr_out_v4f; o[on++] = SPV_SC_OUTPUT; o[on++] = ty_v4f; }
+            o[on++] = (l + 1u) << 16 | OP_TYPE_STRUCT;
+            for (uint32_t k = 0; k < l - 1; k++) o[on++] = a[k];
+            o[on++] = ty_arr;
+            struct_done = 1;
+        } else if (cur_fn && cur_fn == ep_fn && op == target_op) {
+            uint32_t pptr = pos_var;
+            if (pos_is_mem) {
+                pptr = nb++;
+                o[on++] = 5u << 16 | OP_ACCESS_CHAIN; o[on++] = ty_ptr_out_v4f; o[on++] = pptr; o[on++] = pos_var; o[on++] = c_pos_mem;
+            }
+            uint32_t pos = nb++;
+            o[on++] = 4u << 16 | OP_LOAD; o[on++] = ty_v4f; o[on++] = pos; o[on++] = pptr;
+            uint32_t px = nb++, py = nb++, pz = nb++, pw = nb++;
+            o[on++] = 5u << 16 | OP_COMP_EXTRACT; o[on++] = ty_f32; o[on++] = px; o[on++] = pos; o[on++] = 0;
+            o[on++] = 5u << 16 | OP_COMP_EXTRACT; o[on++] = ty_f32; o[on++] = py; o[on++] = pos; o[on++] = 1;
+            o[on++] = 5u << 16 | OP_COMP_EXTRACT; o[on++] = ty_f32; o[on++] = pz; o[on++] = pos; o[on++] = 2;
+            o[on++] = 5u << 16 | OP_COMP_EXTRACT; o[on++] = ty_f32; o[on++] = pw; o[on++] = pos; o[on++] = 3;
+            uint32_t idx_id = c_i0;
+            if (c_vpi15) {
+                uint32_t vpi = nb++, vpic = nb++;
+                o[on++] = 4u << 16 | OP_LOAD; o[on++] = vp_idx_ty; o[on++] = vpi; o[on++] = vp_idx_var;
+                o[on++] = 5u << 16 | OP_BITWISE_AND; o[on++] = vp_idx_ty; o[on++] = vpic; o[on++] = vpi; o[on++] = c_vpi15;
+                idx_id = vpic;
+            }
+            uint32_t rptr = nb++, rmp = nb++;
+            o[on++] = 6u << 16 | OP_ACCESS_CHAIN; o[on++] = ty_ptr_uni_v4f; o[on++] = rptr; o[on++] = var_sup; o[on++] = c_sup_mem; o[on++] = idx_id;
+            o[on++] = 4u << 16 | OP_LOAD; o[on++] = ty_v4f; o[on++] = rmp; o[on++] = rptr;
+            uint32_t sx = nb++, sy = nb++, bx = nb++, by = nb++;
+            o[on++] = 5u << 16 | OP_COMP_EXTRACT; o[on++] = ty_f32; o[on++] = sx; o[on++] = rmp; o[on++] = 0;
+            o[on++] = 5u << 16 | OP_COMP_EXTRACT; o[on++] = ty_f32; o[on++] = sy; o[on++] = rmp; o[on++] = 1;
+            o[on++] = 5u << 16 | OP_COMP_EXTRACT; o[on++] = ty_f32; o[on++] = bx; o[on++] = rmp; o[on++] = 2;
+            o[on++] = 5u << 16 | OP_COMP_EXTRACT; o[on++] = ty_f32; o[on++] = by; o[on++] = rmp; o[on++] = 3;
+            uint32_t mx = nb++, ax = nb++, nx = nb++, my = nb++, ay = nb++, ny = nb++, npos = nb++;
+            o[on++] = 5u << 16 | OP_FMUL; o[on++] = ty_f32; o[on++] = mx; o[on++] = px; o[on++] = sx;
+            o[on++] = 5u << 16 | OP_FMUL; o[on++] = ty_f32; o[on++] = ax; o[on++] = pw; o[on++] = bx;
+            o[on++] = 5u << 16 | OP_FADD; o[on++] = ty_f32; o[on++] = nx; o[on++] = mx; o[on++] = ax;
+            o[on++] = 5u << 16 | OP_FMUL; o[on++] = ty_f32; o[on++] = my; o[on++] = py; o[on++] = sy;
+            o[on++] = 5u << 16 | OP_FMUL; o[on++] = ty_f32; o[on++] = ay; o[on++] = pw; o[on++] = by;
+            o[on++] = 5u << 16 | OP_FADD; o[on++] = ty_f32; o[on++] = ny; o[on++] = my; o[on++] = ay;
+            o[on++] = 7u << 16 | OP_COMP_CONSTRUCT; o[on++] = ty_v4f; o[on++] = npos; o[on++] = nx; o[on++] = ny; o[on++] = pz; o[on++] = pw;
+            o[on++] = 3u << 16 | SPV_OP_STORE; o[on++] = pptr; o[on++] = npos;
+            memcpy(o + on, w + i, l * 4); on += l;
+        } else {
+            memcpy(o + on, w + i, l * 4); on += l;
+        }
+        i += l;
+    }
+    if (!dec_done || !struct_done || on > cap) {
+        free(o);
+        return NULL;
+    }
+    o[3] = nb;
+    if (is_gs) {
+        static int logged_gs;
+        if (!logged_gs++) rt_log("vk: oversized-viewport clip-space remap SPIR-V patch active (GS)");
+    } else {
+        static int logged_vs;
+        if (!logged_vs++) rt_log("vk: oversized-viewport clip-space remap SPIR-V patch active (VS)");
+    }
+    *out_n = on;
+    return o;
+}
+
 // True when the module declares a GroupNonUniform* or SubgroupBallot-style capability (lane masks assume 32 lanes).
 static int uses_subgroup_ops(const uint32_t *w, uint64_t words) {
     for (uint64_t i = 5; i < words;) {
@@ -2668,7 +2878,7 @@ typedef struct {                       // normalized: zero where the state is dy
     uint8_t attr_bind[32];
     uint8_t rate[17];                  // per binding: 0 unused, 1 vertex, 2 instance
     uint8_t indep;                     // P.indep when built: the probe draws through both layouts
-    uint8_t geometry_input, patch_size, gs_passthrough, gs_prepared;
+    uint8_t geometry_input, patch_size, gs_passthrough, gs_prepared, vp_remap;
     float alpha_ref;                   // 0 without an alpha test
     const GfxShader *tcs, *tes;
 } GKey;
@@ -2737,6 +2947,7 @@ static void gkey_fill(const VkPipeState *s, GKey *k) {
     k->patch_size = s->patch_size ? (uint8_t)s->patch_size : 3;
     k->gs_passthrough = s->gs_passthrough;
     k->gs_prepared = s->gs_prepared;
+    k->vp_remap = s->vp_remap != 0;
     k->n_color = (uint8_t)target_count(s);
     for (int i = 0; i < k->n_color; i++) k->color[i] = target_format(s->color_fmt[i], NULL, NULL);
     int d, st;
@@ -2883,15 +3094,21 @@ static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Lay
     if (s->tes) {
         uint64_t ew = 0;
         const uint32_t *ecode = gfx_shader_spirv(s->tes, &ew);
-        uint32_t *patched = off && ecode ? spirv_rebind(ecode, ew, off) : NULL;
+        uint32_t *evp = NULL, *patched = NULL;
+        if (k->vp_remap && !s->gs && ecode) {
+            uint64_t ew2 = 0;
+            evp = spirv_vp_remap(ecode, ew, 0, &ew2);
+            if (evp) ecode = evp, ew = ew2;
+        }
+        patched = off && ecode ? spirv_rebind(ecode, ew, off) : NULL;
         if (ecode && (!off || patched)) em = make_stage_mod(s->tes, patched ? patched : ecode, ew);
-        free(patched);
+        free(evp), free(patched);
         off += binding_span(s->tes) - 1;
     }
     if (s->gs) {
         uint64_t gw = 0;
         const uint32_t *gcode = gfx_shader_spirv(s->gs, &gw);
-        uint32_t *gfwd = NULL, *patched = NULL;
+        uint32_t *gfwd = NULL, *gvp = NULL, *patched = NULL;
         if (gcode && k->gs_passthrough && s->fs) {
             GfxShaderIo pout[32], fin[32];
             const GfxShader *prod = s->tes ? s->tes : s->vs;
@@ -2904,9 +3121,19 @@ static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Lay
             gfwd = spirv_gs_passthrough_forward(gcode, gw, have & need, pout, &gw2);
             if (gfwd) gcode = gfwd, gw = gw2;
         }
+        if (k->vp_remap && gcode) {
+            uint64_t gw2 = 0;
+            gvp = spirv_vp_remap(gcode, gw, 1, &gw2);
+            if (gvp) gcode = gvp, gw = gw2;
+        }
         patched = off && gcode ? spirv_rebind(gcode, gw, off) : NULL;
         if (gcode && (!off || patched)) gm = make_stage_mod(s->gs, patched ? patched : gcode, gw);
-        free(gfwd), free(patched);
+        free(gfwd), free(gvp), free(patched);
+    }
+    if (k->vp_remap && !s->gs && !s->tes && vcode) {
+        uint64_t vn2 = 0;
+        uint32_t *vvp = spirv_vp_remap(vcode, vw, 0, &vn2);
+        if (vvp) free(vpatched), vcode = vpatched = vvp, vw = vn2;
     }
     // Only a VS linked to GS uses the GS-chain dead-distance declaration policy.
     // Plain VS/FS modules retain their original fixup path and uploaded bytes.
@@ -3039,7 +3266,7 @@ typedef struct Lib { struct Lib *next; uint64_t hash; VkPipeline pipe; uint32_t 
 static Lib *libs[LIB_BUCKETS];
 
 typedef struct { uint32_t kind, topo_class, attr_fmt[32], attr_off[32]; uint8_t attr_bind[32], rate[17], pad[3]; } ViKey;
-typedef struct { uint32_t kind, missing; const GfxShader *vs; uint8_t clamp, poly_mode, minus_w, pad; GfxShaderIo fin[32]; } PrKey;
+typedef struct { uint32_t kind, missing; const GfxShader *vs; uint8_t clamp, poly_mode, minus_w, vp_remap; GfxShaderIo fin[32]; } PrKey;
 typedef struct { uint32_t kind; uint8_t dsb, samples, a2c, alpha; const GfxShader *fs; float alpha_ref; uint32_t pad; } FsKey;
 typedef struct { uint32_t kind; uint8_t n_color, samples, a2c, logic_op, blend_en, pad[3]; uint32_t color[8], depth, stencil, wmask;
                  uint8_t blend[8][6]; } FoKey;
@@ -3116,6 +3343,11 @@ static VkPipeline lib_create(int kind, const VkPipeState *s, const GKey *k, VkPi
         sw = vw;
         if (pk->missing && (patched = spirv_add_outputs(vcode, vw, pk->missing, pk->fin, &n2))) vcode = patched, vw = n2;
         else if (pk->missing) LOG_ONCE("vk_pipeline: cannot add missing vertex outputs (mask %#x)", pk->missing);
+        if (pk->vp_remap && vcode) {
+            uint64_t vn2 = 0;
+            uint32_t *vvp = spirv_vp_remap(vcode, vw, 0, &vn2);
+            if (vvp) free(patched), vcode = patched = vvp, vw = vn2;
+        }
         if (!(m = make_stage_mod(s->vs, vcode, vw)).ok) goto out;
         st.stage = VK_SHADER_STAGE_VERTEX_BIT;
         pin_subgroup32(&st, &rq, scode, sw);
@@ -3312,7 +3544,7 @@ static void lib_keys(const VkPipeState *s, const GKey *k, ViKey *v, PrKey *pk, F
     memcpy(v->attr_bind, k->attr_bind, sizeof v->attr_bind), memcpy(v->rate, k->rate, sizeof v->rate);
     memset(pk, 0, sizeof *pk);
     GfxShaderIo fin[32];
-    pk->kind = LIB_PR, pk->vs = s->vs, pk->clamp = k->clamp, pk->poly_mode = k->poly_mode, pk->minus_w = k->minus_w;
+    pk->kind = LIB_PR, pk->vs = s->vs, pk->clamp = k->clamp, pk->poly_mode = k->poly_mode, pk->minus_w = k->minus_w, pk->vp_remap = k->vp_remap;
     pk->missing = vs_union_missing(s, fin);
     for (int i = 0; i < 32; i++)
         if (pk->missing >> i & 1) pk->fin[i] = fin[i];
@@ -3490,7 +3722,7 @@ static void rec_fill(KeyRec *r, const VkPipeState *s) {
 
 // A pipeline was built for a draw: queue its record for the file. Caller holds P.lock.
 static void keys_note(const VkPipeState *s) {
-    if (s->gs || s->tcs || s->tes || !A.on || !K.path[0]) return;             // GS/tess prewarm records need a future explicit format
+    if (s->gs || s->tcs || s->tes || s->vp_remap || !A.on || !K.path[0]) return; // GS/tess/vp_remap need non-legacy format
     KeyRec r;
     rec_fill(&r, s);
     if (!seen_add(rec_hash(&r))) return;
