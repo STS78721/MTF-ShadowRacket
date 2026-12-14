@@ -10,7 +10,7 @@
 //   - NVIDIA RTX / Intel Arc / older Radeon: INT8 Lite stand-in (verified SHA-256 hook) or clean FSR 3.1.6 fallback
 //
 // Linux / Steam Deck (native x86-64 AppImage, zero Wine/Proton):
-//   1. Native amd_fidelityfx_upscaler_vk.so (if placed beside binary or in fsr4/ or YATMB_FSR_DIR)
+//   1. Native amd_fidelityfx_upscaler_vk.so (if placed beside binary or in fsr4/ or NS2_FSR_DIR)
 //   2. libffx_vk_linux.so (MIT PE bridge) + AMD SDK 2.4.0 DLLs in fsr4/:
 //      - Auto-selects native FSR 4.1.2 on RDNA 3/2, or engages FSR 4.1.2 INT8 Lite (ffxvkFsr4Model("lite"))
 //        on Steam Deck Van Gogh & other INT8-capable GPUs
@@ -101,6 +101,7 @@ struct Fsr4State {
     uint32_t ctx_max_rw = 0, ctx_max_rh = 0;
     uint32_t ctx_ow = 0, ctx_oh = 0;
     bool ctx_hdr = false;
+    bool ctx_inv_z = true;
     bool ctx_want_lite = false;
 
     // Fallback storage output image if UE5 out_color lacks STORAGE_BIT
@@ -112,6 +113,7 @@ struct Fsr4State {
     uint64_t eval_frames = 0;
     uint64_t last_eval_frame = 0;
     uint64_t nvn2_last_frame = 0;
+    std::atomic<bool> nvn2_ever{false};
     std::chrono::steady_clock::time_point last_time{};
 };
 
@@ -146,7 +148,7 @@ std::vector<std::string> candidate_dirs() {
             if (x == d) return;
         out.push_back(d);
     };
-    if (const char *e = std::getenv("YATMB_FSR_DIR"); e && *e) push_unique(e);
+    if (const char *e = std::getenv("NS2_FSR_DIR"); e && *e) push_unique(e);
     if (const char *e = std::getenv("TOTK_FSR_DIR"); e && *e) push_unique(e);
     const std::string ex = exe_dir_str();
 #ifdef _WIN32
@@ -182,7 +184,7 @@ void on_ffx_message(uint32_t type, const wchar_t *msg) {
 #endif
     if (type == FFX_API_MESSAGE_TYPE_ERROR)
         rt_log("fsr4: AMD error: %s", buf);
-    else if (std::getenv("YATMB_FSR_DEBUG"))
+    else if (std::getenv("NS2_FSR_DEBUG"))
         rt_log("fsr4: AMD warn: %s", buf);
 }
 
@@ -420,7 +422,11 @@ bool load_locked(Fsr4State &s) {
 
 void destroy_ctx_locked(Fsr4State &s) {
     if (!s.ctx) return;
-    if (s.dev) vkDeviceWaitIdle(s.dev);
+    if (s.dev) {
+        vk_queue_lock();
+        vkDeviceWaitIdle(s.dev);
+        vk_queue_unlock();
+    }
     s.fn_destroy(&s.ctx, nullptr);
     s.ctx = nullptr;
     s.ctx_max_rw = s.ctx_max_rh = s.ctx_ow = s.ctx_oh = 0;
@@ -461,7 +467,7 @@ bool ensure_scratch_locked(Fsr4State &s, VkCtx *c, uint32_t w, uint32_t h, VkFor
 }
 
 bool create_ctx_with_id_locked(Fsr4State &s, uint64_t version_id, uint32_t max_rw, uint32_t max_rh,
-                               uint32_t ow, uint32_t oh, bool hdr, bool want_lite) {
+                               uint32_t ow, uint32_t oh, bool hdr, bool inv_z, bool want_lite) {
     destroy_ctx_locked(s);
 
 #ifdef _WIN32
@@ -505,8 +511,9 @@ bool create_ctx_with_id_locked(Fsr4State &s, uint64_t version_id, uint32_t max_r
     std::memset(&s.desc_upscale, 0, sizeof s.desc_upscale);
     s.desc_upscale.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
     s.desc_upscale.header.pNext = &s.desc_backend.header;
-    s.desc_upscale.flags = FFX_UPSCALE_ENABLE_DEPTH_INVERTED | FFX_UPSCALE_ENABLE_DEPTH_INFINITE |
-                           FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
+    s.desc_upscale.flags = FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
+    if (inv_z)
+        s.desc_upscale.flags |= FFX_UPSCALE_ENABLE_DEPTH_INVERTED | FFX_UPSCALE_ENABLE_DEPTH_INFINITE;
     if (hdr)
         s.desc_upscale.flags |= FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
     else
@@ -534,6 +541,7 @@ bool create_ctx_with_id_locked(Fsr4State &s, uint64_t version_id, uint32_t max_r
     s.ctx_ow = ow;
     s.ctx_oh = oh;
     s.ctx_hdr = hdr;
+    s.ctx_inv_z = inv_z;
     s.ctx_want_lite = want_lite;
 
     ffxQueryGetProviderVersion pv{};
@@ -553,27 +561,27 @@ bool create_ctx_with_id_locked(Fsr4State &s, uint64_t version_id, uint32_t max_r
     mq.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE;
     mq.gpuMemoryUsageUpscaler = &mem;
     uint64_t mb = (s.fn_query(&s.ctx, &mq.header) == FFX_API_RETURN_OK) ? (mem.totalUsageInBytes >> 20) : 0;
-    rt_log("fsr4: AMD FSR %s context ready (%ux%u -> %ux%u, hdr=%d, %.1f ms, %llu MiB VRAM)", s.active_ver,
-           max_rw, max_rh, ow, oh, (int)hdr, ms, (unsigned long long)mb);
+    rt_log("fsr4: AMD FSR %s context ready (%ux%u -> %ux%u, hdr=%d, invZ=%d, %.1f ms, %llu MiB VRAM)", s.active_ver,
+           max_rw, max_rh, ow, oh, (int)hdr, (int)inv_z, ms, (unsigned long long)mb);
     return true;
 }
 
-bool ensure_ctx_locked(Fsr4State &s, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, bool hdr) {
+bool ensure_ctx_locked(Fsr4State &s, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, bool hdr, bool inv_z) {
     bool want_lite = want_lite_model_cfg();
-    if (s.ctx && s.ctx_ow == ow && s.ctx_oh == oh && s.ctx_hdr == hdr &&
+    if (s.ctx && s.ctx_ow == ow && s.ctx_oh == oh && s.ctx_hdr == hdr && s.ctx_inv_z == inv_z &&
         rw <= s.ctx_max_rw && rh <= s.ctx_max_rh &&
         (s.want_fsr3 || s.lite_standin || s.ctx_want_lite == want_lite))
         return true;
 
     uint32_t max_rw = std::max(rw, ow);
     uint32_t max_rh = std::max(rh, oh);
-    if (create_ctx_with_id_locked(s, s.active_id, max_rw, max_rh, ow, oh, hdr, want_lite)) return true;
+    if (create_ctx_with_id_locked(s, s.active_id, max_rw, max_rh, ow, oh, hdr, inv_z, want_lite)) return true;
 
     // If FSR 4 failed (e.g., driver/GPU lacks INT8 dot product), gracefully fall back to FSR 3.1.6 inside the same DLL!
     if (s.active_id != s.fsr3_id && s.fsr3_id) {
         rt_log("fsr4: FSR 4 context failed on this GPU/driver -> falling back to AMD FSR %s", s.fsr3_ver);
         s.lite_active = false;
-        if (create_ctx_with_id_locked(s, s.fsr3_id, max_rw, max_rh, ow, oh, hdr, false)) return true;
+        if (create_ctx_with_id_locked(s, s.fsr3_id, max_rw, max_rh, ow, oh, hdr, inv_z, false)) return true;
     }
 
     s.failed = true;
@@ -730,6 +738,10 @@ int vk_fsr4_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     if (!c || !c->device) return 0;
 
     Fsr4State &s = S();
+    if (!s.nvn2_ever.exchange(true, std::memory_order_acq_rel)) {
+        // Hand permanent context ownership to the replay thread after draining any in-flight present_main CB.
+        vk_present_drain();
+    }
     std::lock_guard<std::mutex> lk(s.mu);
     if (s.failed) return 0;
     if (!s.tried) {
@@ -758,9 +770,11 @@ int vk_fsr4_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     uint64_t fidx = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
     if (fidx <= s.last_eval_frame) return 0;
 
-    bool hdr = ((p->flags & 0x08u) != 0) || in_i->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
-               in_i->format == VK_FORMAT_R16G16B16A16_SFLOAT;
-    if (!ensure_ctx_locked(s, in_w, in_h, out_w, out_h, hdr)) return 0;
+    bool hdr = in_i->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+               in_i->format == VK_FORMAT_R16G16B16A16_SFLOAT ||
+               in_i->format == VK_FORMAT_R32G32B32A32_SFLOAT;
+    bool inv_z = vk_exec_depth_is_inverted(dep_i->image) != 0;
+    if (!ensure_ctx_locked(s, in_w, in_h, out_w, out_h, hdr, inv_z)) return 0;
 
     bool use_scratch = !(out_i->usage & VK_IMAGE_USAGE_STORAGE_BIT);
     VkImage dst_img = out_i->image;
@@ -829,7 +843,7 @@ int vk_fsr4_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     d.preExposure = p->pre_exposure > 0.0f ? p->pre_exposure : 1.0f;
     d.reset = (p->history_reset != 0) || (s.eval_frames == 0);
     d.cameraNear = 0.1f;
-    d.cameraFar = FLT_MAX;
+    d.cameraFar = inv_z ? FLT_MAX : 10000.0f;
     d.cameraFovAngleVertical = 1.0471975f;
     d.viewSpaceToMetersFactor = 1.0f;
     d.flags = hdr ? 0u : (uint32_t)FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
@@ -901,6 +915,7 @@ int vk_fsr4_eval_present(VkCommandBuffer cb, VkImage in_img, VkFormat in_fmt, ui
     if (!c || !c->device) return 0;
 
     Fsr4State &s = S();
+    if (s.nvn2_ever.load(std::memory_order_acquire)) return 0;
     std::lock_guard<std::mutex> lk(s.mu);
     if (s.failed) return 0;
     if (!s.tried) {
@@ -914,7 +929,7 @@ int vk_fsr4_eval_present(VkCommandBuffer cb, VkImage in_img, VkFormat in_fmt, ui
     if (fidx <= s.last_eval_frame) fidx = s.last_eval_frame + 1;
 
     bool hdr = (in_fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || in_fmt == VK_FORMAT_R16G16B16A16_SFLOAT);
-    if (!ensure_ctx_locked(s, in_w, in_h, out_w, out_h, hdr)) return 0;
+    if (!ensure_ctx_locked(s, in_w, in_h, out_w, out_h, hdr, true)) return 0;
 
     constexpr VkAccessFlags2 kAny = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
     VkImageMemoryBarrier2 pre[4] = {

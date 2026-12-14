@@ -1,6 +1,7 @@
 #version 450
 // Bidirectional coarse-to-fine optical-flow compute frame interpolation with static/HUD protection,
-// workgroup-uniform macro scene-cut / black-fade guard, and shared 2x2 quad flow search (6x faster at 4K).
+// 4x4 tile search, 5-tap spatial median, repeating-grid periodicity guard, and strict zero-motion preference
+// so stationary scenes and thin/repeating geometry (tennis nets, fences, UI) never wobble or double-image.
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D uPrev;
@@ -19,7 +20,8 @@ layout(push_constant) uniform PC {
 } pc;
 
 shared uint s_macro_cut;
-shared vec2 s_mv[8][8];
+shared vec2 s_mv[4][4];
+shared uint s_ambig[4][4];
 
 float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 
@@ -27,15 +29,14 @@ float patch_cost(vec2 uv, vec2 mv_px, vec2 inv_sz) {
     vec2 half_uv = 0.5 * mv_px * inv_sz;
     vec2 p_uv = clamp(uv - half_uv, vec2(0.0), vec2(1.0));
     vec2 c_uv = clamp(uv + half_uv, vec2(0.0), vec2(1.0));
-    vec2 s = 2.0 * inv_sz;
+    vec2 s = 3.0 * inv_sz;
     float sad = 0.0;
     sad += abs(luma(texture(uPrev, p_uv).rgb) - luma(texture(uCur, c_uv).rgb)) * 2.0;
     sad += abs(luma(texture(uPrev, p_uv + vec2( s.x,  0.0)).rgb) - luma(texture(uCur, c_uv + vec2( s.x,  0.0)).rgb));
     sad += abs(luma(texture(uPrev, p_uv + vec2(-s.x,  0.0)).rgb) - luma(texture(uCur, c_uv + vec2(-s.x,  0.0)).rgb));
     sad += abs(luma(texture(uPrev, p_uv + vec2( 0.0,  s.y)).rgb) - luma(texture(uCur, c_uv + vec2( 0.0,  s.y)).rgb));
     sad += abs(luma(texture(uPrev, p_uv + vec2( 0.0, -s.y)).rgb) - luma(texture(uCur, c_uv + vec2( 0.0, -s.y)).rgb));
-    // Gentle zero-motion regularization avoids noisy vectors on flat sky/walls.
-    return sad * (1.0 / 6.0) + 0.0015 * length(mv_px);
+    return sad * (1.0 / 6.0) + 0.0020 * length(mv_px);
 }
 
 void main() {
@@ -77,49 +78,68 @@ void main() {
         return;
     }
 
-    // Coarse-to-fine symmetric optical-flow search evaluated once per 2x2 pixel quad (17 evaluations per quad).
-    if ((lid.x & 1u) == 0u && (lid.y & 1u) == 0u) {
+    // Coarse-to-fine symmetric optical-flow search evaluated once per 4x4 tile.
+    if ((lid.x & 3u) == 0u && (lid.y & 3u) == 0u) {
         vec2 best_mv = vec2(0.0);
+        uint ambig = 0u;
         if (in_bounds) {
-            vec2 quv = clamp((vec2(pos) + 1.0) * inv_sz, vec2(0.0), vec2(1.0));
-            float qdiff = length(texture(uCur, quv).rgb - texture(uPrev, quv).rgb);
-            if (!(pc.still_thresh > 0.0 && qdiff < pc.still_thresh * 0.5)) {
-                float best_cost = patch_cost(quv, best_mv, inv_sz);
-                // Level 0: full 8-direction coarse step captures diagonal camera pans cleanly.
-                float st0 = 10.0 * pc.flow_scale;
-                if (st0 >= 0.25) {
+            vec2 tuv = clamp((vec2(pos) + 2.0) * inv_sz, vec2(0.0), vec2(1.0));
+            float tdiff = length(texture(uCur, tuv).rgb - texture(uPrev, tuv).rgb);
+            float zero_cost = patch_cost(tuv, vec2(0.0), inv_sz);
+            if (!(pc.still_thresh > 0.0 && tdiff < pc.still_thresh && zero_cost < 0.015)) {
+                float best_cost = zero_cost;
+                float second_cost = 1e9;
+                float st0 = 16.0 * pc.flow_scale;
+                if (st0 >= 0.5) {
                     vec2 base = best_mv;
                     for (int dy = -1; dy <= 1; dy++) {
                         for (int dx = -1; dx <= 1; dx++) {
                             if (dx == 0 && dy == 0) continue;
                             vec2 cand = base + vec2(float(dx), float(dy)) * st0;
-                            float cost = patch_cost(quv, cand, inv_sz);
+                            float cost = patch_cost(tuv, cand, inv_sz);
                             if (cost < best_cost) {
+                                second_cost = best_cost;
                                 best_cost = cost;
                                 best_mv = cand;
+                            } else if (cost < second_cost) {
+                                second_cost = cost;
                             }
                         }
                     }
+                    if (length(best_mv) > 1.0 && second_cost < best_cost * 1.08 + 0.006) {
+                        ambig = 1u;
+                    }
                 }
-                // Levels 1 & 2: 4-direction diamond refinement (half the texture fetches, smooth sub-block convergence).
                 const vec2 dirs[4] = vec2[4](vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0));
-                float refine[2] = float[2](4.0 * pc.flow_scale, 1.5 * pc.flow_scale);
-                for (int lvl = 0; lvl < 2; lvl++) {
+                float refine[3] = float[3](7.0 * pc.flow_scale, 3.0 * pc.flow_scale, 1.0 * pc.flow_scale);
+                for (int lvl = 0; lvl < 3; lvl++) {
                     float st = refine[lvl];
                     if (st < 0.25) continue;
                     vec2 base = best_mv;
+                    float lvl_second = 1e9;
                     for (int k = 0; k < 4; k++) {
                         vec2 cand = base + dirs[k] * st;
-                        float cost = patch_cost(quv, cand, inv_sz);
+                        float cost = patch_cost(tuv, cand, inv_sz);
                         if (cost < best_cost) {
+                            lvl_second = best_cost;
                             best_cost = cost;
                             best_mv = cand;
+                        } else if (cost < lvl_second) {
+                            lvl_second = cost;
                         }
                     }
+                    if (lvl == 0 && length(best_mv) > 2.0 && lvl_second < best_cost * 1.06 + 0.005) {
+                        ambig = 1u;
+                    }
+                }
+                if (length(best_mv) > 0.0 && best_cost >= zero_cost * 0.78 - 0.004) {
+                    best_mv = vec2(0.0);
+                    ambig = 0u;
                 }
             }
         }
-        s_mv[lid.y >> 1][lid.x >> 1] = best_mv;
+        s_mv[lid.y >> 2][lid.x >> 2] = best_mv;
+        s_ambig[lid.y >> 2][lid.x >> 2] = ambig;
     }
     barrier();
 
@@ -128,7 +148,7 @@ void main() {
     vec3 cPrev = texture(uPrev, uv).rgb;
     vec3 cCur = texture(uCur, uv).rgb;
 
-    // Per-pixel 5-tap local temporal difference preserves sharp static/HUD elements at native output resolution.
+    // Per-pixel 5-tap local temporal difference preserves sharp static scenes & 2D HUD at native output resolution.
     vec2 s = 2.0 * inv_sz;
     float d0 = length(cCur - cPrev);
     float d1 = length(texture(uCur, uv + vec2( s.x, 0.0)).rgb - texture(uPrev, uv + vec2( s.x, 0.0)).rgb);
@@ -142,7 +162,27 @@ void main() {
         return;
     }
 
-    vec2 best_mv = s_mv[lid.y >> 1][lid.x >> 1];
+    int tx = int(lid.x >> 2);
+    int ty = int(lid.y >> 2);
+    if (s_ambig[ty][tx] != 0u) {
+        imageStore(uOut, ivec2(pos), vec4(cCur, 1.0));
+        return;
+    }
+
+    // 5-tap spatial median across neighboring 4x4 tiles suppresses isolated flow spikes.
+    vec2 n0 = s_mv[ty][tx];
+    vec2 n1 = s_mv[ty][max(tx - 1, 0)];
+    vec2 n2 = s_mv[ty][min(tx + 1, 3)];
+    vec2 n3 = s_mv[max(ty - 1, 0)][tx];
+    vec2 n4 = s_mv[min(ty + 1, 3)][tx];
+    vec2 vmin = min(min(min(n0, n1), min(n2, n3)), n4);
+    vec2 vmax = max(max(max(n0, n1), max(n2, n3)), n4);
+    vec2 best_mv = (n0 + n1 + n2 + n3 + n4 - vmin - vmax) * (1.0 / 3.0);
+
+    if (length(best_mv) < 0.35) {
+        imageStore(uOut, ivec2(pos), vec4(cCur, 1.0));
+        return;
+    }
 
     // Native-resolution bidirectional motion-compensated sampling at fractional time alpha.
     vec2 uvPrev = clamp(uv - pc.alpha * best_mv * inv_sz, vec2(0.0), vec2(1.0));
@@ -151,16 +191,15 @@ void main() {
     vec3 wCur  = texture(uCur, uvCur).rgb;
 
     float match_err = length(wPrev - wCur);
-    // Per-pixel occlusion/cut fallback: prefer current real frame to prevent double-vision ghosting.
-    if (d0 > pc.cut_thresh && match_err > pc.cut_thresh * 0.85) {
+    // Strict disocclusion & double-vision guard: if the warp does not clearly beat zero-motion error,
+    // pass through the crisp current real frame instead of ghosting two offset copies together.
+    if (match_err > d0 * 0.75 || (d0 > pc.cut_thresh && match_err > pc.cut_thresh * 0.75)) {
         imageStore(uOut, ivec2(pos), vec4(cCur, 1.0));
         return;
     }
 
     vec3 warped = mix(wPrev, wCur, pc.alpha);
-    vec3 linear_fb = mix(cPrev, cCur, pc.alpha);
-    // Confidence-weighted blend: crisp motion-compensated warp where flow matches, smooth disocclusion fallback otherwise.
-    float conf = clamp(1.0 - match_err * 3.0, 0.0, 1.0);
-    vec3 out_rgb = mix(mix(linear_fb, cCur, 0.35), warped, conf);
+    float conf = clamp(1.0 - match_err * 4.0, 0.0, 1.0);
+    vec3 out_rgb = mix(cCur, warped, conf);
     imageStore(uOut, ivec2(pos), vec4(out_rgb, 1.0));
 }

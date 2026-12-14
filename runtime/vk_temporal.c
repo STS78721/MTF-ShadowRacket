@@ -177,8 +177,8 @@ int vk_temporal_present(VkCommandBuffer cb, VkImage src, VkImageLayout src_layou
                         uint32_t frame_id, int menu_open) {
     (void)src_fmt;
     if (!cb || !src || !dst || !src_rect || !dst_rect) return 0;
-    // Skip when the title already ran native engine NVN2 EvaluateDlss (UE5 pre-HUD path).
-    if (vk_dlss_nvn2_recent() || vk_fsr4_nvn2_recent() || vk_xess_nvn2_recent()) return 0;
+    // Skip when the title already ran native engine NVN2 EvaluateDlss for this exact frame.
+    if (vk_dlss_nvn2_for_frame(frame_id) || vk_fsr4_nvn2_recent() || vk_xess_nvn2_recent()) return 0;
 
     const char *up = cfg_value("NS2_UPSCALER");
     int want_dlss_sr = up && !strcmp(up, "dlss") && vk_dlss_available();
@@ -191,24 +191,15 @@ int vk_temporal_present(VkCommandBuffer cb, VkImage src, VkImageLayout src_layou
     int ow = dst_rect[2], oh = dst_rect[3];
     if (cw < 32 || ch < 32 || ow < 32 || oh < 32) return 0;
 
-    // Temporal upscalers require in <= out (clamp down if the user's window is smaller than internal render res).
-    uint32_t out_w = (uint32_t)ow, out_h = (uint32_t)oh;
-    uint32_t in_w = (uint32_t)(cw <= ow ? cw : ow);
-    uint32_t in_h = (uint32_t)(ch <= oh ? ch : oh);
-    if (want_dlss_sr) {
-        // NVIDIA DLSS NGX rejects odd dimensions and ratios in the (33.3%..50%) dead zone between Ultra Performance
-        // (fixed 33.3%) and Performance (min 50%) — e.g. Switch 2 853x480 -> 1080p or 1706x960 -> 4K (44.4%).
-        // Pre-fitting T.hist to 50% (even) keeps neural DLSS 4.5 active with zero 0xbad00005 NGX errors.
-        uint32_t half_w = (out_w / 2u) & ~1u, half_h = (out_h / 2u) & ~1u;
-        uint32_t third_w = (out_w / 3u) & ~1u, third_h = (out_h / 3u) & ~1u;
-        if (in_w < half_w && in_w * 3u > out_w + 4u) in_w = half_w;
-        if (in_h < half_h && in_h * 3u > out_h + 4u) in_h = half_h;
-        if (in_w < third_w) in_w = third_w;
-        if (in_h < third_h) in_h = third_h;
-        in_w &= ~1u;
-        in_h &= ~1u;
-        if (in_w < 32) in_w = 32;
-        if (in_h < 32) in_h = 32;
+    // Temporal upscalers require even dimensions and in <= out (clamp down if the window is smaller than render res).
+    uint32_t out_w = (uint32_t)ow & ~1u, out_h = (uint32_t)oh & ~1u;
+    uint32_t in_w = ((uint32_t)(cw <= ow ? cw : ow)) & ~1u;
+    uint32_t in_h = ((uint32_t)(ch <= oh ? ch : oh)) & ~1u;
+    if (in_w < 32 || in_h < 32 || out_w < 32 || out_h < 32) return 0;
+    // Guard NVIDIA NGX (33.3%..50%) dead zone between UltraPerformance and MaxPerformance (Notebook §9.4).
+    if (want_dlss_sr && in_w < out_w && (uint64_t)in_w * 2u < (uint64_t)out_w && (uint64_t)in_w * 3u > (uint64_t)out_w) {
+        in_w = (out_w / 2u) & ~1u;
+        in_h = (out_h / 2u) & ~1u;
     }
 
     VkCtx *c = vk_ctx();
@@ -274,10 +265,11 @@ int vk_temporal_present(VkCommandBuffer cb, VkImage src, VkImageLayout src_layou
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &mi},
     };
+    uint32_t mv_mode = reset ? 1u : ((want_dlss_fg && !want_fsr4 && !want_xess) ? 2u : 0u);
     struct {
         uint32_t w, h, reset;
         float flow_scale;
-    } pc = {in_w, in_h, (uint32_t)reset, 1.0f};
+    } pc = {in_w, in_h, mv_mode, 1.0f};
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, T.pipe);
     T.push(cb, VK_PIPELINE_BIND_POINT_COMPUTE, T.layout, 0, 3, wr);
     vkCmdPushConstants(cb, T.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);

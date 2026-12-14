@@ -49,6 +49,11 @@ PFun_slReflexSleep *p_reflex_sleep;
 PFun_slPCLSetMarker *p_pcl_marker;
 PFN_vkGetDeviceProcAddr p_gdpa;
 PFN_vkGetInstanceProcAddr p_gipa;
+using PFn_slHookVkPresent = VkResult (*)(VkQueue, const VkPresentInfoKHR *, bool &);
+using PFn_slHookVkAfterPresent = VkResult (*)();
+PFn_slHookVkPresent p_common_vk_present;
+PFn_slHookVkAfterPresent p_common_vk_after_present;
+bool g_common_hooks_probed;
 
 void log_cb(sl::LogType type, const char *msg) {
     if (type != sl::LogType::eInfo) rt_log("streamline: %s", msg);
@@ -388,7 +393,7 @@ extern "C" int sl_shim_evaluate(VkCommandBuffer cb, const SlShimFrame *f) {
     c.cameraFwd = {f->cam_fwd[0], f->cam_fwd[1], f->cam_fwd[2]};
     c.cameraNear = f->near_plane, c.cameraFar = f->far_plane;
     c.cameraFOV = f->fov, c.cameraAspectRatio = f->aspect;
-    c.motionVectorsInvalidValue = 0;
+    c.motionVectorsInvalidValue = f->mv_invalid;
     c.depthInverted = f->depth_inverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     c.cameraMotionIncluded = sl::Boolean::eTrue;
     c.motionVectors3D = sl::Boolean::eFalse;
@@ -469,7 +474,7 @@ extern "C" int sl_shim_tag_fg_nvn2(VkCommandBuffer cb, const SlShimFrame *f) {
     c.cameraFwd = {f->cam_fwd[0], f->cam_fwd[1], f->cam_fwd[2]};
     c.cameraNear = f->near_plane, c.cameraFar = f->far_plane;
     c.cameraFOV = f->fov, c.cameraAspectRatio = f->aspect;
-    c.motionVectorsInvalidValue = 0;
+    c.motionVectorsInvalidValue = f->mv_invalid;
     c.depthInverted = f->depth_inverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     c.cameraMotionIncluded = sl::Boolean::eTrue;
     c.motionVectors3D = sl::Boolean::eFalse;
@@ -481,11 +486,13 @@ extern "C" int sl_shim_tag_fg_nvn2(VkCommandBuffer cb, const SlShimFrame *f) {
 
     sl::Resource depth = to_sl_res(f->depth), mvec = to_sl_res(f->mvec);
     sl::Extent ein{0, 0, f->in_w, f->in_h};
+    sl::Extent ebb{};
+    int have_ebb = (f->bb_rect[2] > 0 && f->bb_rect[3] > 0) ? to_sl_ebb(f->bb_rect, 0, 0, &ebb) : 0;
     sl::ResourceTag tags[3];
     uint32_t nt = 0;
     tags[nt++] = sl::ResourceTag(&depth, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &ein);
     tags[nt++] = sl::ResourceTag(&mvec, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &ein);
-    tags[nt++] = sl::ResourceTag(nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle{}, nullptr);
+    tags[nt++] = sl::ResourceTag(nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle{}, have_ebb ? &ebb : nullptr);
     return p_tag(*tok, vp, tags, nt, reinterpret_cast<sl::CommandBuffer *>(cb)) == sl::Result::eOk ? 1 : 0;
 }
 
@@ -525,8 +532,39 @@ extern "C" void sl_shim_fg_clear_tags(VkCommandBuffer cb, uint32_t frame_index, 
     p_tag(*tok, vp, tags, 5u, reinterpret_cast<sl::CommandBuffer *>(cb));
 }
 
+extern "C" void sl_shim_notify_external_present(VkQueue queue, VkSwapchainKHR sc, int after) {
+    if (!g_init || !p_feature_fn || InterlockedCompareExchange(&g_sl_shutting_down, 0, 0)) return;
+    if (!g_common_hooks_probed) {
+        g_common_hooks_probed = true;
+        feature_fn(p_common_vk_present, sl::kFeatureCommon, "slHookVkPresent");
+        feature_fn(p_common_vk_after_present, sl::kFeatureCommon, "slHookVkAfterPresent");
+        if (p_common_vk_present) {
+            rt_log("dlss: Streamline common present hook bound for external FG swapchain (presentCommon active)");
+        }
+    }
+    if (!after) {
+        if (p_common_vk_present) {
+            VkPresentInfoKHR pi{};
+            pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+            uint32_t img_idx = 0;
+            if (sc) {
+                pi.swapchainCount = 1;
+                pi.pSwapchains = &sc;
+                pi.pImageIndices = &img_idx;
+            }
+            bool skip = false;
+            p_common_vk_present(queue, &pi, skip);
+        }
+    } else {
+        if (p_common_vk_after_present) p_common_vk_after_present();
+    }
+}
+
 extern "C" void sl_shim_shutdown(void) {
     if (!g_init || InterlockedExchange(&g_sl_shutting_down, 1)) return;
+    p_common_vk_present = nullptr;
+    p_common_vk_after_present = nullptr;
+    g_common_hooks_probed = false;
     if (p_shutdown) p_shutdown();
     g_init = false;
     g_want_fg = false;
@@ -733,7 +771,7 @@ void wcopy(uint16_t *dst, const wchar_t *src) {
     dst[i] = 0;
 }
 
-// this executable's file name ("mkw.exe"): the profile's application
+// this executable's file name ("mtf.exe"): the profile's application
 void exe_name(uint16_t *out) {
     wchar_t p[MAX_PATH];
     DWORD n = GetModuleFileNameW(nullptr, p, MAX_PATH);
@@ -893,6 +931,7 @@ int sl_shim_evaluate(VkCommandBuffer, const SlShimFrame *) { return 0; }
 int sl_shim_tag_fg_nvn2(VkCommandBuffer, const SlShimFrame *) { return 0; }
 int sl_shim_tag_fg(VkCommandBuffer, const SlShimFrame *) { return 0; }
 void sl_shim_fg_clear_tags(VkCommandBuffer, uint32_t, uint32_t, uint32_t, const int32_t *) {}
+void sl_shim_notify_external_present(VkQueue, VkSwapchainKHR, int) {}
 void sl_shim_shutdown(void) {}
 int sl_shim_fg_set(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) { return 0; }
 int sl_shim_fg_state(uint32_t *max_frames, uint32_t *status, uint32_t *presented, uint32_t *min_side) {

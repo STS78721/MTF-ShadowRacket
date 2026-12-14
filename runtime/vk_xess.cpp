@@ -8,6 +8,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -59,6 +60,7 @@ struct XessState {
     uint32_t ctx_ow = 0, ctx_oh = 0;
     xess_quality_settings_t ctx_qual = XESS_QUALITY_SETTING_QUALITY;
     bool ctx_hdr = false;
+    bool ctx_inv_z = true;
     char ver_str[32] = {};
 
     VkImage scratch_out = VK_NULL_HANDLE;
@@ -70,6 +72,7 @@ struct XessState {
     uint64_t eval_frames = 0;
     uint64_t last_eval_frame = 0;
     uint64_t nvn2_last_frame = 0;
+    std::atomic<bool> nvn2_ever{false};
 };
 
 XessState &X() {
@@ -94,7 +97,7 @@ const char *xess_err(xess_result_t r) {
 void on_xess_log(const char *msg, xess_logging_level_t lvl) {
     if (lvl >= XESS_LOGGING_LEVEL_ERROR)
         rt_log("xess: Intel error: %s", msg ? msg : "");
-    else if (std::getenv("YATMB_XESS_DEBUG"))
+    else if (std::getenv("NS2_XESS_DEBUG"))
         rt_log("xess: Intel warn: %s", msg ? msg : "");
 }
 
@@ -111,7 +114,7 @@ bool load_locked(XessState &x) {
     x.tried = true;
 
     std::vector<std::string> dirs;
-    if (const char *e = std::getenv("YATMB_XESS_DIR"); e && *e) dirs.emplace_back(e);
+    if (const char *e = std::getenv("NS2_XESS_DIR"); e && *e) dirs.emplace_back(e);
     if (const char *e = std::getenv("TOTK_XESS_DIR"); e && *e) dirs.emplace_back(e);
     const std::string ex = exe_dir_str();
     if (!ex.empty()) {
@@ -204,21 +207,13 @@ int promoted_to(VkStructureType t) {
     }
 }
 
-xess_quality_settings_t xess_quality_from_cfg() {
-    const char *pre = cfg_value("NS2_UPSCALER_PRESET");
-    if (!pre || !*pre) return XESS_QUALITY_SETTING_QUALITY;
-    if (!std::strcmp(pre, "native")) return XESS_QUALITY_SETTING_AA;
-    if (!std::strcmp(pre, "ultra_quality")) return XESS_QUALITY_SETTING_ULTRA_QUALITY;
-    if (!std::strcmp(pre, "quality")) return XESS_QUALITY_SETTING_QUALITY;
-    if (!std::strcmp(pre, "balanced")) return XESS_QUALITY_SETTING_BALANCED;
-    if (!std::strcmp(pre, "performance")) return XESS_QUALITY_SETTING_PERFORMANCE;
-    if (!std::strcmp(pre, "ultra_performance")) return XESS_QUALITY_SETTING_ULTRA_PERFORMANCE;
-    return XESS_QUALITY_SETTING_QUALITY;
-}
-
 void destroy_ctx_locked(XessState &x) {
     if (!x.ctx) return;
-    if (x.dev) vkDeviceWaitIdle(x.dev);
+    if (x.dev) {
+        vk_queue_lock();
+        vkDeviceWaitIdle(x.dev);
+        vk_queue_unlock();
+    }
     x.fn_destroy(x.ctx);
     x.ctx = nullptr;
     x.ctx_ow = x.ctx_oh = 0;
@@ -319,8 +314,9 @@ VkImageMemoryBarrier2 img_barrier(VkImage img, VkImageAspectFlags asp, VkAccessF
     return b;
 }
 
-bool ensure_ctx_locked_qual(XessState &x, uint32_t ow, uint32_t oh, bool hdr, xess_quality_settings_t qual) {
-    if (x.ctx && x.ctx_ow == ow && x.ctx_oh == oh && x.ctx_qual == qual && x.ctx_hdr == hdr) return true;
+bool ensure_ctx_locked_qual(XessState &x, uint32_t ow, uint32_t oh, bool hdr, bool inv_z, xess_quality_settings_t qual) {
+    if (x.ctx && x.ctx_ow == ow && x.ctx_oh == oh && x.ctx_qual == qual && x.ctx_hdr == hdr && x.ctx_inv_z == inv_z)
+        return true;
     destroy_ctx_locked(x);
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -336,13 +332,13 @@ bool ensure_ctx_locked_qual(XessState &x, uint32_t ow, uint32_t oh, bool hdr, xe
     xess_vk_init_params_t ip{};
     ip.outputResolution = {ow, oh};
     ip.qualitySetting = qual;
-    ip.initFlags = (uint32_t)XESS_INIT_FLAG_INVERTED_DEPTH |
+    ip.initFlags = (inv_z ? (uint32_t)XESS_INIT_FLAG_INVERTED_DEPTH : 0u) |
                    (uint32_t)(hdr ? XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE : XESS_INIT_FLAG_LDR_INPUT_COLOR);
     r = x.fn_init(x.ctx, &ip);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (r != XESS_RESULT_SUCCESS) {
-        rt_log("xess: xessVKInit failed (%d: %s, %ux%u, qual=%d, hdr=%d)", (int)r, xess_err(r), ow, oh, (int)qual,
-               (int)hdr);
+        rt_log("xess: xessVKInit failed (%d: %s, %ux%u, qual=%d, hdr=%d, invZ=%d)", (int)r, xess_err(r), ow, oh,
+               (int)qual, (int)hdr, (int)inv_z);
         x.fn_destroy(x.ctx);
         x.ctx = nullptr;
         x.failed = true;
@@ -354,19 +350,16 @@ bool ensure_ctx_locked_qual(XessState &x, uint32_t ow, uint32_t oh, bool hdr, xe
     x.ctx_oh = oh;
     x.ctx_qual = qual;
     x.ctx_hdr = hdr;
+    x.ctx_inv_z = inv_z;
 
     if (x.fn_xefx) {
         xess_version_t fx{};
         if (x.fn_xefx(x.ctx, &fx) == XESS_RESULT_SUCCESS && (fx.major || fx.minor || fx.patch))
             rt_log("xess: Intel XeFX %u.%u.%u (XMX hardware path)", fx.major, fx.minor, fx.patch);
     }
-    rt_log("xess: Intel XeSS %s context ready (%ux%u, qual=%d, hdr=%d, %.1f ms)", x.ver_str, ow, oh, (int)qual,
-           (int)hdr, ms);
+    rt_log("xess: Intel XeSS %s context ready (%ux%u, qual=%d, hdr=%d, invZ=%d, %.1f ms)", x.ver_str, ow, oh, (int)qual,
+           (int)hdr, (int)inv_z, ms);
     return true;
-}
-
-bool ensure_ctx_locked(XessState &x, uint32_t ow, uint32_t oh, bool hdr) {
-    return ensure_ctx_locked_qual(x, ow, oh, hdr, xess_quality_from_cfg());
 }
 
 xess_quality_settings_t xess_quality_for_ratio(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h) {
@@ -538,6 +531,10 @@ int vk_xess_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     if (!c || !c->device) return 0;
 
     XessState &x = X();
+    if (!x.nvn2_ever.exchange(true, std::memory_order_acq_rel)) {
+        // Hand permanent context ownership to the replay thread after draining any in-flight present_main CB.
+        vk_present_drain();
+    }
     std::lock_guard<std::mutex> lk(x.mu);
     if (!x.ok || !x.inst_ok || !x.dev_ext_ok || !x.dev_feat_ok || x.failed) return 0;
 
@@ -560,9 +557,12 @@ int vk_xess_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     uint64_t fidx = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
     if (fidx <= x.last_eval_frame) return 0;
 
-    bool hdr = ((p->flags & 0x08u) != 0) || in_i->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
-               in_i->format == VK_FORMAT_R16G16B16A16_SFLOAT;
-    if (!ensure_ctx_locked(x, out_w, out_h, hdr)) return 0;
+    bool hdr = in_i->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+               in_i->format == VK_FORMAT_R16G16B16A16_SFLOAT ||
+               in_i->format == VK_FORMAT_R32G32B32A32_SFLOAT;
+    bool inv_z = vk_exec_depth_is_inverted(dep_i->image) != 0;
+    xess_quality_settings_t qual = xess_quality_for_ratio(in_w, in_h, out_w, out_h);
+    if (!ensure_ctx_locked_qual(x, out_w, out_h, hdr, inv_z, qual)) return 0;
 
     auto *ev = static_cast<XessViews *>(std::calloc(1, sizeof(XessViews)));
     if (!ev) return 0;
@@ -701,6 +701,7 @@ int vk_xess_eval_present(VkCommandBuffer cb, VkImage in_img, VkImageView in_v, V
     if (!c || !c->device) return 0;
 
     XessState &x = X();
+    if (x.nvn2_ever.load(std::memory_order_acquire)) return 0;
     std::lock_guard<std::mutex> lk(x.mu);
     if (!x.ok || !x.inst_ok || !x.dev_ext_ok || !x.dev_feat_ok || x.failed) return 0;
 
@@ -709,7 +710,7 @@ int vk_xess_eval_present(VkCommandBuffer cb, VkImage in_img, VkImageView in_v, V
 
     bool hdr = (in_fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || in_fmt == VK_FORMAT_R16G16B16A16_SFLOAT);
     xess_quality_settings_t qual = xess_quality_for_ratio(in_w, in_h, out_w, out_h);
-    if (!ensure_ctx_locked_qual(x, out_w, out_h, hdr, qual)) return 0;
+    if (!ensure_ctx_locked_qual(x, out_w, out_h, hdr, true, qual)) return 0;
 
     x.fn_vel_scale(x.ctx, 1.0f, 1.0f);
 

@@ -4,6 +4,22 @@ All notable changes to **SteelTemple MTF-ShadowRacket** (*Mario Tennis Fever* PC
 
 ---
 
+## [0.3.1] - 2026-12-14
+
+### PBR Metallic & Reflection-Probe Lighting Fix (#3), Zero-Wobble Frame Generation & Streamline External-Present Bridge (#4)
+
+- **Restored PBR Metallic & Reflection-Probe Lighting (fixes [#3](https://github.com/STS78721/MTF-ShadowRacket/issues/3)):**
+  - *Mario Tennis Fever*'s Camelot Engine allocates 6-layer PBR reflection probes (`256×256 R11G11B10F`, 7 mips) and environment cubemaps (`512×512 BC1`, 10 mips) as `NVN_TEXTURE_TARGET_2D_ARRAY` and samples them via `CUBEMAP` views.
+  - Enabled `VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT` on square 6-layer `2D_ARRAY` images (`runtime/vk.h`, `runtime/vk_texture.c`, preserving the AMD >6-layer array guard) and permitted `VK_IMAGE_VIEW_TYPE_CUBE` / `CUBE_ARRAY` views in `runtime/vk_exec_draw.c:get_view()`, restoring bright specular reflections on rackets, umpire stands, umbrella frames, ball carts, light poles, and fences with `0` Vulkan validation errors.
+- **Zero-Wobble Frame Generation & Streamline External-Present Bridge (fixes [#4](https://github.com/STS78721/MTF-ShadowRacket/issues/4)):**
+  - Upgraded GPU optical-flow motion estimation (`runtime/shaders/temporal_mv.comp` v2.1 & `runtime/shaders/fg_interp.comp` v2) with 4×4 tile search (`±32 px`), 5-tap median filtering, **dual-scale periodicity/aperture-ambiguity detection (`20 px` + `8 px`)** eliminating false motion across repeating tennis nets/fences/court lines, tight static-scene pass-through (zero blur or duplication when stationary), and DLSS 4 Secondary AI OFA `65504.0` invalid-MV handoff.
+  - Added `sl_shim_notify_external_present()` (`runtime/sl_shim.cpp`, `vk_dlss.c`, `gfx_present.c`), invoking Streamline's `slHookVkPresent` / `slHookVkAfterPresent` around AMD FSR-FG and Intel XeSS-FG presents to completely eliminate `Streamline presentCommon() was not observed` errors when pairing **NVIDIA DLSS Super Resolution** with **AMD FSR-FG** or **Intel XeSS-FG**.
+  - Added AMD Native Vulkan FSR-FG 4-slot committed frame ring, exact viewport `generationRect`, F1 menu pause, pre-ImGui `HUDLessColor` snapshot for the FPS overlay, and render-res 2D HUD protection gate (`runtime/shaders/fsr_fg_hud_gate.comp`).
+  - Added GPU-timestamp-compensated `8.333 ms` half-frame Optical-Flow FG cadence pacing (`vk_backend.c`), `nvn2_ever` + `vk_present_drain()` + `vk_queue_lock()` upscaler safety (`vk_fsr4.cpp`, `vk_xess.cpp`), synchronous fullscreen startup swapchain guards (`gfx_window_win.c`), and clean Windows exit (`TerminateProcess` preventing `0xc0000005` Streamline teardown crashes).
+  - Verified universal `x86-64-v2` `libmtfrt.a` (`0` unguarded AVX/AVX2 instructions) and full Linux / Steam Deck AppImage parity.
+
+---
+
 ## [0.3.0] - 2026-12-13
 
 ### 100% Pure-Rust Toolchain, Multi-Vendor Upscaling & Frame Gen, Restored Court Lighting & Native 4K

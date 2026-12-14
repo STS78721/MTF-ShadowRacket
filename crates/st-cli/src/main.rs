@@ -8,8 +8,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use st_lifter::{LiftConfig, run_lift};
 use st_romfs::{
-    ExpectedManifest, ExtractOnly, ExtractOptions, PackageSelect, extract_nup, inspect_nup,
-    pack_romfs, verify_exefs, write_romfs_index, write_romfs_index_from_nup,
+    ExpectedManifest, ExtractOnly, ExtractOptions, PackageSelect, extract_nros_from_nup,
+    extract_nup, inspect_nup, pack_romfs, verify_exefs, write_aoc_indexes_from_nup,
+    write_romfs_index, write_romfs_index_from_loose_dir, write_romfs_index_from_nup,
     write_romfs_placeholder,
 };
 use st_shaders::{
@@ -68,6 +69,12 @@ enum Cmd {
         /// Optional root folder into which matching DLC / Switch 2 Upgrade Pack addons are packed as aoc-<idx>/
         #[arg(long)]
         extract_aoc_to: Option<PathBuf>,
+        /// Optional output directory for extracting dynamic .nro modules directly from RomFS
+        #[arg(long)]
+        extract_nros_to: Option<PathBuf>,
+        /// Optional RomFS path prefix when extracting .nro modules (e.g. "nro/Ounce_Release")
+        #[arg(long, default_value = "")]
+        extract_nros_prefix: String,
         /// Skip SHA-256 verification of extracted files
         #[arg(long)]
         no_verify: bool,
@@ -81,9 +88,9 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Build binary TOTKRFS1 (packed) or TOTKRFS2 (direct in-place .nup) romfs-index.bin and romfs_config.h
+    /// Build binary TOTKRFS1 (packed), TOTKRFS2 (direct .nup), or TOTKRFS3 (direct loose folder) romfs-index.bin and romfs_config.h
     RomfsIndex {
-        /// Packed RomFS directory (containing index.json + romfs.bin) OR a direct .nup container file
+        /// Packed RomFS directory, loose RomFS directory, OR a direct .nup container file
         #[arg(long)]
         romfs: PathBuf,
         /// Output build directory for romfs-index.bin and romfs_config.h
@@ -92,6 +99,9 @@ enum Cmd {
         /// Target title ID in hex (for multi-package direct .nup indexing)
         #[arg(long)]
         title_id: Option<String>,
+        /// Optional root output directory to also emit zero-copy TOTKRFS2 aoc-<idx>/aoc-index.bin for matching addons
+        #[arg(long)]
+        aoc_v2_out: Option<PathBuf>,
         /// Emit ROMFS_MISSING placeholder instead of reading index.json
         #[arg(long)]
         placeholder: bool,
@@ -105,7 +115,7 @@ enum Cmd {
         #[arg(long)]
         expected: PathBuf,
     },
-    /// Lift ARM64 Switch 2 NSO modules into portable C chunks (drop-in for recomp/gen.py)
+    /// Lift ARM64 Switch 2 NSO/NRO modules into portable C chunks (drop-in for recomp/gen.py)
     Lift {
         /// ExeFS directory containing NSO modules
         #[arg(long)]
@@ -113,9 +123,15 @@ enum Cmd {
         /// Output directory for generated C chunks, layout.h/json, patches.h, manifests
         #[arg(long)]
         out: PathBuf,
-        /// Comma-separated module list (e.g. main,subsdk0,subsdk1,subsdk2,sdk); empty = all
+        /// Comma-separated static module list (e.g. main,subsdk3,sdk); empty = all
         #[arg(long)]
         modules: Option<String>,
+        /// Optional directory of dynamic .nro modules to pre-lift alongside static modules
+        #[arg(long)]
+        nro_dir: Option<PathBuf>,
+        /// Optional comma-separated subset of .nro stems to lift (empty = all .nro files in --nro-dir)
+        #[arg(long)]
+        nro_filter: Option<String>,
         /// Optional code patch table (patches-*.txt)
         #[arg(long)]
         patches: Option<PathBuf>,
@@ -402,6 +418,8 @@ fn run() -> Result<ExitCode> {
             package_index,
             title_id,
             extract_aoc_to,
+            extract_nros_to,
+            extract_nros_prefix,
             no_verify,
         } => {
             let parsed_tid = match title_id {
@@ -428,8 +446,13 @@ fn run() -> Result<ExitCode> {
                 extract_aoc_to,
             };
             let rep = extract_nup(&nup, &out, &opts)?;
+            let nro_cnt = if let Some(ref nro_out) = extract_nros_to {
+                extract_nros_from_nup(&nup, &extract_nros_prefix, nro_out, parsed_tid)?
+            } else {
+                0
+            };
             println!(
-                "Extracted packages {:?} in {} ms (exefs: {} extracted / {} skipped; romfs: {} extracted / {} skipped; aoc packs: {})",
+                "Extracted packages {:?} in {} ms (exefs: {} extracted / {} skipped; romfs: {} extracted / {} skipped; aoc packs: {}; nros: {})",
                 rep.selected_packages,
                 rep.elapsed_ms,
                 rep.exefs.as_ref().map(|t| t.extracted_files).unwrap_or(0),
@@ -437,6 +460,7 @@ fn run() -> Result<ExitCode> {
                 rep.romfs.as_ref().map(|t| t.extracted_files).unwrap_or(0),
                 rep.romfs.as_ref().map(|t| t.skipped_files).unwrap_or(0),
                 rep.aoc.len(),
+                nro_cnt,
             );
             Ok(ExitCode::SUCCESS)
         }
@@ -456,6 +480,7 @@ fn run() -> Result<ExitCode> {
             romfs,
             out,
             title_id,
+            aoc_v2_out,
             placeholder,
         } => {
             if placeholder {
@@ -477,6 +502,27 @@ fn run() -> Result<ExitCode> {
                 let res = write_romfs_index_from_nup(&romfs, &out, parsed_tid)?;
                 println!(
                     "Wrote TOTKRFS2 direct-NUP romfs-index.bin ({} files, {} bytes, index_sha256={}) in {} ms",
+                    res.file_count, res.index_bytes_len, res.index_sha256, res.elapsed_ms
+                );
+                if let Some(ref aoc_root) = aoc_v2_out {
+                    let aocs = write_aoc_indexes_from_nup(&romfs, aoc_root, parsed_tid)?;
+                    for a in aocs {
+                        println!(
+                            "Wrote TOTKRFS2 direct-NUP aoc-{}/aoc-index.bin ({} files, {} bytes) in {} ms",
+                            a.aoc_index, a.file_count, a.index_bytes_len, a.elapsed_ms
+                        );
+                    }
+                }
+            } else if romfs.join("index.json").is_file() {
+                let res = write_romfs_index(&romfs, &out)?;
+                println!(
+                    "Wrote TOTKRFS1 romfs-index.bin ({} files, {} bytes, index_sha256={}) in {} ms",
+                    res.file_count, res.index_bytes_len, res.index_sha256, res.elapsed_ms
+                );
+            } else if romfs.is_dir() {
+                let res = write_romfs_index_from_loose_dir(&romfs, &out)?;
+                println!(
+                    "Wrote TOTKRFS3 direct loose-folder romfs-index.bin ({} files, {} bytes, index_sha256={}) in {} ms",
                     res.file_count, res.index_bytes_len, res.index_sha256, res.elapsed_ms
                 );
             } else {
@@ -517,6 +563,8 @@ fn run() -> Result<ExitCode> {
             exefs,
             out,
             modules,
+            nro_dir,
+            nro_filter,
             patches,
             mods,
             jobs,
@@ -530,6 +578,14 @@ fn run() -> Result<ExitCode> {
         } => {
             let mut cfg = LiftConfig::new(exefs, out);
             cfg.modules = modules.map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            });
+            cfg.nro_dir = nro_dir;
+            cfg.nro_filter = nro_filter.map(|s| {
                 s.split(',')
                     .map(str::trim)
                     .filter(|m| !m.is_empty())

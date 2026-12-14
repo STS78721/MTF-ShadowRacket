@@ -10,6 +10,7 @@ typedef struct p_eval_dlss_s p_eval_dlss;
 
 // 1 when user requested NVIDIA DLSS upscaling or NVIDIA DLSS Frame Generation at start.
 int vk_dlss_wanted(void);
+int vk_dlss_sr_wanted(void);
 int vk_dlssg_wanted(void);
 // 1 when Streamline has initialized and is interposing Vulkan (Notebook §3.1: keep host_image_copy off).
 int vk_dlss_interposing(void);
@@ -54,8 +55,11 @@ int vk_dlss_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence);
 // Tag UE5 depth + motion vectors for Streamline DLSS-G when another temporal upscaler (FSR 4 / FSR 3.1 / XeSS) ran SR.
 int vk_dlss_tag_fg_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence);
 
-// Universal present-stage hooks (vk_temporal.c) for non-UE5 / non-NVN2-DLSS titles (e.g. MTF, MKW, SMBW).
+// Universal present-stage hooks (vk_temporal.c) for non-UE5 / non-NVN2-DLSS titles.
 int vk_dlss_nvn2_recent(void);
+int vk_dlss_nvn2_for_frame(uint32_t frame_id);
+// Notify Streamline's common plugin before/after an external FG swapchain (AMD FSR-FG / Intel XeSS-FG) presents.
+void vk_dlss_notify_external_present(VkQueue queue, VkSwapchainKHR sc, int after);
 int vk_dlss_eval_present(VkCommandBuffer cb, VkImage in_img, VkImageView in_v, VkFormat in_fmt, uint32_t in_w,
                          uint32_t in_h, VkImage out_img, VkImageView out_v, VkFormat out_fmt, uint32_t out_w,
                          uint32_t out_h, VkImage dep_img, VkImageView dep_v, VkImage mv_img, VkImageView mv_v,

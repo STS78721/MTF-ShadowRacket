@@ -214,3 +214,6 @@ void vk_exec_oq_pass_end(VkExec *ex);
 // landed in guest memory (completion callbacks ran). Used from pool/buffer InvalidateMappedRange.
 void vk_exec_oq_sync_range(uint64_t addr, uint64_t size);
 void vk_exec_mark_depth_cleared(const VkTexImage *img, uint32_t base_layer, uint32_t layers);
+// Tracks the last depth-clear polarity per VkImage so DLSS/FSR/XeSS auto-detect reverse-Z (clear < 0.5) vs standard-Z.
+void vk_exec_note_depth_clear(VkImage img, float depth);
+int vk_exec_depth_is_inverted(VkImage img);

@@ -17,6 +17,7 @@
 #include "ui/menu.h"
 #include "vk.h"
 #include "vk_dlss.h"
+#include "vk_exec.h"
 
 double frame_step_limit_hz(void);
 
@@ -29,6 +30,7 @@ static struct {
     uint32_t fg_set;          // last frames sent to sl_shim_fg_set (~0u = never)
     uint32_t last_in_w, last_in_h, last_out_w, last_out_h;
     uint64_t eval_frames, last_eval_frame, nvn2_last_frame;
+    volatile uint32_t nvn2_last_fid;
     volatile uint64_t fg_tagged_fid;
     volatile uint32_t fg_overlay_pres;
     volatile uint32_t fg_last_status;
@@ -47,6 +49,11 @@ int vk_dlss_wanted(void) {
     const char *up = cfg_value("NS2_UPSCALER");
     const char *fg = cfg_value("TOTK_FG_MODE");
     return (up && !strcmp(up, "dlss")) || (fg && !strcmp(fg, "dlss_fg"));
+}
+
+int vk_dlss_sr_wanted(void) {
+    const char *up = cfg_value("NS2_UPSCALER");
+    return up && !strcmp(up, "dlss");
 }
 
 int vk_dlssg_wanted(void) {
@@ -489,9 +496,10 @@ int vk_dlss_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
     f.in_w = in_w; f.in_h = in_h;
     f.out_w = out_w; f.out_h = out_h;
     f.bb_rect[0] = 0; f.bb_rect[1] = 0; f.bb_rect[2] = (int32_t)out_w; f.bb_rect[3] = (int32_t)out_h;
-    f.hdr = ((p->flags & 0x08u) != 0) || in_i->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
-            in_i->format == VK_FORMAT_R16G16B16A16_SFLOAT;
-    f.depth_inverted = 1;   // UE5 always uses reverse-Z (1=near, 0=far)
+    f.hdr = (in_i->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+             in_i->format == VK_FORMAT_R16G16B16A16_SFLOAT ||
+             in_i->format == VK_FORMAT_R32G32B32A32_SFLOAT) ? 1 : 0;
+    f.depth_inverted = vk_exec_depth_is_inverted(dep_i->image);
     f.mv_dilated = 0;
     f.mv_scale[0] = (p->mv_scale_x != 0.0f ? p->mv_scale_x : 1.0f) / (float)in_w;
     f.mv_scale[1] = (p->mv_scale_y != 0.0f ? p->mv_scale_y : 1.0f) / (float)in_h;
@@ -538,6 +546,7 @@ int vk_dlss_eval_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence) 
         D.eval_frames++;
         D.last_eval_frame = fidx;
         D.nvn2_last_frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
+        __atomic_store_n(&D.nvn2_last_fid, fidx, __ATOMIC_RELEASE);
         if (f.fg) __atomic_store_n(&D.fg_tagged_fid, fidx, __ATOMIC_RELEASE);
         if (D.eval_frames == 1 || (D.eval_frames % 600) == 0) {
             rt_log("dlss: NVIDIA Streamline DLSS active (%ux%u -> %ux%u, fmt=%d, frames=%llu)",
@@ -578,7 +587,7 @@ int vk_dlss_tag_fg_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence
     f.frame_index = fidx;
     f.reset = p->history_reset ? 1 : 0;
     f.in_w = in_w; f.in_h = in_h; f.out_w = out_w; f.out_h = out_h;
-    f.depth_inverted = 1;
+    f.depth_inverted = vk_exec_depth_is_inverted(dep_i->image);
     f.mv_scale[0] = (p->mv_scale_x != 0.0f ? p->mv_scale_x : 1.0f) / (float)in_w;
     f.mv_scale[1] = (p->mv_scale_y != 0.0f ? p->mv_scale_y : 1.0f) / (float)in_h;
     f.jitter[0] = p->jitter_x; f.jitter[1] = p->jitter_y;
@@ -598,6 +607,7 @@ int vk_dlss_tag_fg_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence
         D.last_out_w = out_w; D.last_out_h = out_h;
         D.last_eval_frame = fidx;
         D.nvn2_last_frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
+        __atomic_store_n(&D.nvn2_last_fid, fidx, __ATOMIC_RELEASE);
         __atomic_store_n(&D.fg_tagged_fid, fidx, __ATOMIC_RELEASE);
     }
     return ok;
@@ -606,6 +616,18 @@ int vk_dlss_tag_fg_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, uint64_t fence
 int vk_dlss_nvn2_recent(void) {
     uint64_t cur = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
     return D.nvn2_last_frame > 0 && cur >= D.nvn2_last_frame && (cur - D.nvn2_last_frame) <= 2;
+}
+
+int vk_dlss_nvn2_for_frame(uint32_t frame_id) {
+    if (frame_id > 0) {
+        uint32_t last_fid = __atomic_load_n(&D.nvn2_last_fid, __ATOMIC_ACQUIRE);
+        if (last_fid > 0) return last_fid == frame_id;
+    }
+    return vk_dlss_nvn2_recent();
+}
+
+void vk_dlss_notify_external_present(VkQueue queue, VkSwapchainKHR sc, int after) {
+    if (D.ok) sl_shim_notify_external_present(queue, sc, after);
 }
 
 static int dlss_mode_for_ratio(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h) {
@@ -650,6 +672,7 @@ int vk_dlss_eval_present(VkCommandBuffer cb, VkImage in_img, VkImageView in_v, V
     f.mv_dilated = 0;
     f.mv_scale[0] = 1.0f / (float)in_w;
     f.mv_scale[1] = 1.0f / (float)in_h;
+    f.mv_invalid = (tag_fg && vk_dlssg_frames() > 0 && !menu_is_open()) ? 65504.0f : 0.0f;
     f.pre_exposure = 1.0f;
     set_identity4(f.view_to_clip); set_identity4(f.clip_to_view);
     set_identity4(f.clip_to_prev_clip); set_identity4(f.prev_clip_to_clip); set_identity4(f.identity);
@@ -699,6 +722,8 @@ int vk_dlss_tag_fg_present(VkCommandBuffer cb, VkImage dep_img, VkImageView dep_
     f.depth_inverted = 1;
     f.mv_scale[0] = 1.0f / (float)in_w;
     f.mv_scale[1] = 1.0f / (float)in_h;
+    f.mv_invalid = 65504.0f;
+    f.bb_rect[0] = 0; f.bb_rect[1] = 0; f.bb_rect[2] = (int32_t)out_w; f.bb_rect[3] = (int32_t)out_h;
     set_identity4(f.view_to_clip); set_identity4(f.clip_to_view);
     set_identity4(f.clip_to_prev_clip); set_identity4(f.prev_clip_to_clip); set_identity4(f.identity);
     f.cam_up[1] = 1.0f; f.cam_right[0] = 1.0f; f.cam_fwd[2] = 1.0f;

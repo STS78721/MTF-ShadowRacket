@@ -244,7 +244,7 @@ int vk_fg_interp_record(VkCommandBuffer cb, float alpha, int prev_slot, int cur_
     struct { float alpha, flow_scale, still_thresh, cut_thresh; uint32_t width, height, pad0, pad1; } pc = {
         .alpha = alpha,
         .flow_scale = (float)flow_pct / 100.0f,
-        .still_thresh = still_on ? 0.018f : 0.0f,
+        .still_thresh = still_on ? 0.025f : 0.0f,
         .cut_thresh = 0.24f,
         .width = w,
         .height = h,

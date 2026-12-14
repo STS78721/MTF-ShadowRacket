@@ -13,6 +13,7 @@
 // The in-game menu (ui/menu.h) draws over the game image in the present's command buffer, after the blit. The window's
 // size and fullscreen state are the settings DKB_WINDOW_SIZE and DKB_FULLSCREEN, which the back end applies at start
 // and whenever a cfg_set changes them (window_settings_live -> gfx_window_apply_settings).
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,7 +34,7 @@
 #include "vk_xefg.h"
 #include "platform/platform.h"
 
-#define FRAMES 4
+#define FRAMES 8
 #define MAX_IMAGES 16
 #define VSYNC_NS 1000000000ull
 #define VSYNC_HZ 60
@@ -115,6 +116,28 @@ static VkQueryPool g_ts_pool;
 static int g_ts_state;   // 0 not set up, 1 ready, -1 no timestamps
 static float g_ts_period;
 static uint8_t g_ts_on[FRAMES];
+static uint8_t g_ts_is_fg[FRAMES];
+static volatile uint64_t g_fg_gpu_ns;   // smoothed EMA of optical-flow FG GPU time for OLED-safe flip pacing
+
+static void present_ts_consume(VkCtx *c, unsigned slot) {
+    if (!g_ts_on[slot]) return;
+    uint64_t tv[2];
+    if (g_ts_pool && vkGetQueryPoolResults(c->device, g_ts_pool, 2 * slot, 2, sizeof tv, tv, sizeof tv[0],
+                                           VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && tv[1] >= tv[0]) {
+        uint64_t ns = (uint64_t)((double)(tv[1] - tv[0]) * g_ts_period);
+        if (perf_gpu_timing()) perf_present_gpu(ns);
+        if (g_ts_is_fg[slot] && ns <= 10000000ull) {
+            uint64_t capped = ns > 4000000ull ? 4000000ull : ns;
+            uint64_t prev = __atomic_load_n(&g_fg_gpu_ns, __ATOMIC_RELAXED);
+            uint64_t next = prev ? (prev * 7ull + capped) / 8ull : capped;
+            __atomic_store_n(&g_fg_gpu_ns, next, __ATOMIC_RELAXED);
+        }
+    }
+    g_ts_on[slot] = 0;
+    g_ts_is_fg[slot] = 0;
+}
+
+uint64_t vk_present_fg_gpu_ns(void) { return __atomic_load_n(&g_fg_gpu_ns, __ATOMIC_RELAXED); }
 static unsigned g_frame;
 static int g_capture;
 static VkBuffer g_cap_buf;
@@ -648,11 +671,15 @@ static void present_flip_entry_locked(const PendingFlip *pf) {
     uint64_t cur_pid = pf->pid ? pf->pid : __atomic_load_n(&g_reflex_present_id, __ATOMIC_RELAXED);
     if (pf->xefg_mode) {
         if (!g_xefg_mode || !c) return;
-        const char *pe = cfg_value("DKB_VK_PRESENT");
+        const char *pe = cfg_value("NS2_VK_PRESENT");
         int vsync_fifo = !strcmp(pe, "fifo") ? 1 : 0;
-        if (!vk_xefg_present(c, pf->xefg_slot, pf->xefg_sig_val, (uint32_t)cur_pid,
-                             pf->xefg_dt_ms, pf->xefg_reset, vsync_fifo))
-            plat_xchg32(&g_dirty, 1);
+        // Notify NVIDIA Streamline sl.common presentCommon() so DLSS SR + Intel XeSS-FG runs with zero
+        // "Streamline presentCommon() was not observed" bookkeeping errors.
+        vk_dlss_notify_external_present(c->gfx_queue, VK_NULL_HANDLE, 0);
+        int ok = vk_xefg_present(c, pf->xefg_slot, pf->xefg_sig_val, (uint32_t)cur_pid,
+                                 pf->xefg_dt_ms, pf->xefg_reset, vsync_fifo);
+        vk_dlss_notify_external_present(c->gfx_queue, VK_NULL_HANDLE, 1);
+        if (!ok) plat_xchg32(&g_dirty, 1);
         return;
     }
     if (!g_sc || !c) return;
@@ -664,14 +691,18 @@ static void present_flip_entry_locked(const PendingFlip *pf) {
                                .pWaitSemaphores = &g_render_done[idx], .swapchainCount = 1, .pSwapchains = &g_sc,
                                .pImageIndices = &idx};
         vk_antilag_present();
+        // Notify NVIDIA Streamline sl.common presentCommon() before/after AMD's FrameInterpolationSwapChainVK
+        // present so DLSS SR + AMD FSR-FG never emits "Streamline presentCommon() was not observed" errors.
         // MUST NOT hold vk_queue_lock across vk_fsr_fg_queue_present: FFX worker submits via our lock-wrapped callback.
+        vk_dlss_notify_external_present(c->gfx_queue, VK_NULL_HANDLE, 0);
         VkResult r = vk_fsr_fg_queue_present(c->gfx_queue, &pi);
+        vk_dlss_notify_external_present(c->gfx_queue, VK_NULL_HANDLE, 1);
         if (cur_pid && vk_xell_active()) vk_xell_marker((uint32_t)cur_pid, 5);
         vk_device_fault_report(r);
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
         return;
     }
-    vk_dlssg_on_present(g_sc_ext.width, g_sc_ext.height, g_sc_n, menu_is_open(), (uint32_t)cur_pid);
+    if (g_sc_dlssg) vk_dlssg_on_present(g_sc_ext.width, g_sc_ext.height, g_sc_n, menu_is_open(), (uint32_t)cur_pid);
     int sl_reflex = vk_dlssg_reflex();
     if (sl_reflex) vk_dlss_pcl_marker(4, (uint32_t)cur_pid);
     else vk_reflex_marker(4);   // VK_LATENCY_MARKER_PRESENT_START_NV (+ XeLL if active)
@@ -692,7 +723,7 @@ static void present_flip_entry_locked(const PendingFlip *pf) {
     vk_queue_unlock();
     if (sl_reflex) vk_dlss_pcl_marker(5, (uint32_t)cur_pid);
     else vk_reflex_marker(5);   // VK_LATENCY_MARKER_PRESENT_END_NV (+ XeLL if active)
-    vk_dlssg_post_present();
+    if (g_sc_dlssg) vk_dlssg_post_present();
     vk_device_fault_report(r);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
 }
@@ -1110,7 +1141,7 @@ void gfx_fit_rect(int cw, int ch, int dw, int dh, int out[4]) {
 }
 
 static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4], int defer,
-                          uint64_t explicit_pid, VkPresentTicket *out) {
+                          uint64_t explicit_pid, uint64_t explicit_frame, VkPresentTicket *out) {
     if (out) memset(out, 0, sizeof *out);
     int general = layout == VK_IMAGE_LAYOUT_GENERAL;
     gfx_window_start();
@@ -1143,11 +1174,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         rt_log("gfx: present fence wait timed out");
         goto out;
     }
-    uint64_t tv[2];
-    if (g_ts_on[slot] && vkGetQueryPoolResults(c->device, g_ts_pool, 2 * slot, 2, sizeof tv, tv, sizeof tv[0],
-                                               VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && tv[1] >= tv[0])
-        perf_present_gpu((uint64_t)((double)(tv[1] - tv[0]) * g_ts_period));
-    g_ts_on[slot] = 0;
+    present_ts_consume(c, slot);
     uint32_t idx = 0;
     uint32_t xf_slot = 0;
     VkImage dst = VK_NULL_HANDLE;
@@ -1299,9 +1326,10 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         last_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
         last_write = 0;
     } else if (g_sc_is_fsr_fg) {
-        vk_fsr_fg_record_prepare(c, cb, dst, last, g_sc_fmt, g_sc_ext.width, g_sc_ext.height, 0.0f, 0);
+        vk_fsr_fg_record_prepare(c, cb, dst, last, g_sc_fmt, g_sc_ext.width, g_sc_ext.height, to, explicit_frame,
+                                 overlay, menu_is_open(), 0.0f, 0);
         __atomic_store_n(&g_fg_hist_ready, 0, __ATOMIC_RELAXED);
-    } else if (vk_fg_active_multiplier() > 1) {
+    } else if (!g_sc_dlssg && vk_fg_active_multiplier() > 1) {
         sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, last_stage, last_write,
                      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
         fg_ready = vk_fg_capture_record(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -1358,7 +1386,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     } else {
-        vk_dlssg_on_blit(cb, g_sc_ext.width, g_sc_ext.height, menu_is_open());
+        if (g_sc_dlssg) vk_dlssg_on_blit(cb, g_sc_ext.width, g_sc_ext.height, menu_is_open());
         sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, last_stage, last_write, VK_PIPELINE_STAGE_2_NONE, 0);
     }
     vk_crumb(cb, VK_CRUMB_PRESENT_END, crumb);
@@ -1380,7 +1408,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     } else {
         waits[nw++] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_acquire[slot],
                                               .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
-        if (!g_sc_is_fsr_fg) {
+        if (g_sc_dlssg) {
             VkSemaphore isem = VK_NULL_HANDLE;
             uint64_t ival = 0;
             vk_dlssg_take_inputs_wait(&isem, &ival);
@@ -1401,6 +1429,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     vk_queue_unlock();
     if (r == VK_SUCCESS) {
         g_ts_on[slot] = (uint8_t)timed;
+        g_ts_is_fg[slot] = 0;
         uint64_t use_pid = explicit_pid ? explicit_pid : __atomic_load_n(&g_reflex_present_id, __ATOMIC_RELAXED);
         float dt_ms = 16.67f;
         if (g_xefg_mode) {
@@ -1449,16 +1478,16 @@ out:
 }
 
 void vk_present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]) {
-    present_image(src, layout, fmt, w, h, crop, 0, 0, NULL);
+    present_image(src, layout, fmt, w, h, crop, 0, 0, 0, NULL);
 }
 
 void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]) {
-    present_image(src, layout, fmt, w, h, crop, 1, 0, NULL);
+    present_image(src, layout, fmt, w, h, crop, 1, 0, 0, NULL);
 }
 
 void vk_present_blit_ticket(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4],
-                            uint64_t pid, VkPresentTicket *out) {
-    present_image(src, layout, fmt, w, h, crop, 1, pid, out);
+                            uint64_t pid, uint64_t frame, VkPresentTicket *out) {
+    present_image(src, layout, fmt, w, h, crop, 1, pid, frame, out);
 }
 
 void vk_present_flip(void) {
@@ -1493,7 +1522,7 @@ void vk_present_flip_ticket(const VkPresentTicket *t) {
 // while the real frame stays queued in g_pending_flips until vk_present_flip_ticket presents it.
 static int present_fg_frame_locked(float alpha, int prev_slot, int cur_slot, int check_gen, uint64_t sc_gen) {
     VkCtx *c = vk_ctx();
-    if (!c || g_sc_is_fsr_fg || g_xefg_mode) return 0;
+    if (!c || g_sc_is_fsr_fg || g_xefg_mode || g_sc_dlssg) return 0;
     int ok = 0;
     if (!g_sc || wsys_minimized() || plat_cas32(&g_dirty, 0, 0) || !g_fg_hist_ready ||
         (check_gen && sc_gen != g_sc_gen) ||
@@ -1501,11 +1530,7 @@ static int present_fg_frame_locked(float alpha, int prev_slot, int cur_slot, int
 
     unsigned slot = g_frame % FRAMES;
     if (vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 1000000000ull) != VK_SUCCESS) return 0;
-    uint64_t tv[2];
-    if (g_ts_on[slot] && vkGetQueryPoolResults(c->device, g_ts_pool, 2 * slot, 2, sizeof tv, tv, sizeof tv[0],
-                                               VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && tv[1] >= tv[0])
-        perf_present_gpu((uint64_t)((double)(tv[1] - tv[0]) * g_ts_period));
-    g_ts_on[slot] = 0;
+    present_ts_consume(c, slot);
 
     uint32_t idx = 0;
     VkResult r = sc_fns()->acquire(c->device, g_sc, 50000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
@@ -1524,6 +1549,12 @@ static int present_fg_frame_locked(float alpha, int prev_slot, int cur_slot, int
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(cb, &bi);
+    if (!g_ts_state) g_ts_state = (g_ts_pool = vk_ts_pool(FRAMES, &g_ts_period)) ? 1 : -1;
+    int fg_timed = g_ts_state > 0;
+    if (fg_timed) {
+        vkCmdResetQueryPool(cb, g_ts_pool, 2 * slot, 2);
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_ts_pool, 2 * slot);
+    }
     VkImage dst = g_sc_img[idx];
     sync_barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
@@ -1554,6 +1585,7 @@ static int present_fg_frame_locked(float alpha, int prev_slot, int cur_slot, int
         last_write = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
     }
     sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, last_stage, last_write, VK_PIPELINE_STAGE_2_NONE, 0);
+    if (fg_timed) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_ts_pool, 2 * slot + 1);
     vkEndCommandBuffer(cb);
 
     VkSemaphoreSubmitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_acquire[slot],
@@ -1568,6 +1600,8 @@ static int present_fg_frame_locked(float alpha, int prev_slot, int cur_slot, int
     r = vkQueueSubmit2(c->gfx_queue, 1, &si, g_fence[slot]);
     vk_queue_unlock();
     if (r == VK_SUCCESS) {
+        g_ts_on[slot] = (uint8_t)fg_timed;
+        g_ts_is_fg[slot] = (uint8_t)fg_timed;
         VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
                                .waitSemaphoreCount = 1, .pWaitSemaphores = &g_render_done[idx],
                                .swapchainCount = 1, .pSwapchains = &g_sc, .pImageIndices = &idx};
@@ -1640,6 +1674,11 @@ void gfx_window_release_vk(void) {
             g_sc_view[i] = VK_NULL_HANDLE;
         }
         if (g_pool) vkDestroyCommandPool(c->device, g_pool, NULL);
+        if (g_ts_pool) { vkDestroyQueryPool(c->device, g_ts_pool, NULL); g_ts_pool = VK_NULL_HANDLE; }
+        g_ts_state = 0;
+        memset(g_ts_on, 0, sizeof g_ts_on);
+        memset(g_ts_is_fg, 0, sizeof g_ts_is_fg);
+        __atomic_store_n(&g_fg_gpu_ns, 0, __ATOMIC_RELAXED);
         if (g_sc) {
             if (g_sc_is_fsr_fg) {
                 vk_fsr_fg_destroy_swapchain(c, g_sc);

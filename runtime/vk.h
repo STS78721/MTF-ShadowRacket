@@ -177,7 +177,7 @@ typedef struct {
 } VkPresentTicket;
 void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]);
 void vk_present_blit_ticket(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4],
-                            uint64_t pid, VkPresentTicket *out);
+                            uint64_t pid, uint64_t frame, VkPresentTicket *out);
 void vk_present_flip_ticket(const VkPresentTicket *t);
 // FSR 1 on the present (vk_fsr.c): records EASU (+ RCAS) of src's crop rectangle {x, y, w, h} into the rectangle out
 // {x, y, w, h} of dst, a swapchain image in TRANSFER_DST; src is in GENERAL and fmt its format. 0 = nothing recorded
@@ -193,6 +193,8 @@ int vk_fg_active_multiplier(void);
 int vk_fg_history_ready(void);
 int vk_present_fg_frame(float alpha);
 int vk_present_fg_frame_ticket(float alpha, const VkPresentTicket *t);
+uint64_t vk_present_fg_gpu_ns(void);
+int vk_exec_depth_is_inverted(VkImage img);
 // Colour adjustment on the present (vk_color.c): with TOTK_COLOR_* away from their defaults, records a pass that writes
 // src's crop rectangle {x, y, w, h}, adjusted, into an RGBA16F image of that size in GENERAL and returns it (the caller
 // scales that one instead, crop {0, 0, w, h}); VK_NULL_HANDLE = nothing recorded. src is in GENERAL, fmt its format.
@@ -447,6 +449,7 @@ typedef struct {
     uint8_t fb_usage;              // created with ATTACHMENT_FEEDBACK_LOOP usage (VK_FEEDBACK_LAYOUT, attachable images)
     uint8_t fb_learned;            // a draw sampled it while it was a written attachment of the open pass: its passes
                                    // attach it in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (vk_exec.c vk_exec_pass_begin)
+    uint8_t cube_compat;           // created with VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT (supports CUBE / CUBE_ARRAY views)
     uint8_t dsmode;                // NVNtextureDepthStencilMode recorded from builder defaults/SetDepthStencilMode
     uint64_t depth_cleared_frame;  // presented frame + 1 this private depth image was last cleared
     uint64_t depth_cleared_mask;   // bitmask of layers cleared during depth_cleared_frame

@@ -124,6 +124,7 @@ struct XefgState {
     int xell_mode_en = -1;
     uint32_t xell_mode_us = 0;
     std::atomic<int> xell_active{0};
+    std::atomic<uint32_t> xell_slept_fid{0};
     std::atomic<uint64_t> xell_sleep_calls{0};
     std::atomic<uint64_t> xell_sleep_ok{0};
     std::atomic<uint64_t> xell_sleep_err{0};
@@ -1005,14 +1006,16 @@ void vk_xell_update(const VkCtx *c, int enable, uint32_t min_interval_us) {
 void vk_xell_sleep(uint32_t frame_id) {
     XefgState &s = S();
     if (!s.xell_active.load(std::memory_order_acquire) || !frame_id) return;
+    if (frame_id <= s.xell_slept_fid.load(std::memory_order_acquire)) return;
     std::shared_lock<std::shared_mutex> xlk(s.xell_mu);
     if (!s.xell_ctx || !s.fn_xell_sleep) return;
 
     xell_result_t r = s.fn_xell_sleep(s.xell_ctx, frame_id);
+    s.xell_slept_fid.store(frame_id, std::memory_order_release);
     uint64_t n = s.xell_sleep_calls.fetch_add(1, std::memory_order_relaxed) + 1;
     if (r == XELL_RESULT_SUCCESS) {
         uint64_t ok = s.xell_sleep_ok.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (ok == 1 || (ok % 600) == 0) {
+        if (ok == 1 || (ok % 300) == 0) {
             rt_log("xell: xellSleep active (frame_id=%u, calls=%llu, ok=%llu, err=%llu, markers=%llu)",
                    frame_id, (unsigned long long)n, (unsigned long long)ok,
                    (unsigned long long)s.xell_sleep_err.load(std::memory_order_relaxed),
@@ -1029,6 +1032,9 @@ void vk_xell_marker(uint32_t frame_id, int marker_type) {
     XefgState &s = S();
     if (!s.xell_active.load(std::memory_order_acquire) || !frame_id) return;
     if (marker_type < 0 || marker_type >= (int)XELL_MARKER_COUNT) return;
+    // Never emit a marker for a frame_id before xellSleep(frame_id) has completed.
+    uint32_t slept = s.xell_slept_fid.load(std::memory_order_acquire);
+    if (!slept || frame_id > slept) return;
     std::shared_lock<std::shared_mutex> xlk(s.xell_mu);
     if (!s.xell_ctx || !s.fn_xell_marker) return;
     s.fn_xell_marker(s.xell_ctx, frame_id, (xell_latency_marker_type_t)marker_type);
@@ -1039,7 +1045,7 @@ void vk_xell_marker(uint32_t frame_id, int marker_type) {
 
 int vk_xefg_wanted(void) {
     if (S().xefg_perm_fail.load(std::memory_order_acquire)) return 0;
-    const char *m = cfg_value("TOTK_FG_MODE");
+    const char *m = cfg_value("NS2_FG_MODE");
     if (!m || (std::strcmp(m, "xefg") != 0 && std::strcmp(m, "xess_fg") != 0)) return 0;
     VkCtx *c = vk_ctx();
     if (c && (!c->has_ext_mem_win32 || !c->has_ext_sem_win32)) return 0;
@@ -1590,6 +1596,18 @@ void vk_xefg_shutdown(const VkCtx *c) {
     s.mv_pipe_ok = false;
 
     s.xell_active.store(0, std::memory_order_release);
+    s.xell_slept_fid.store(0, std::memory_order_release);
+    if (s.presents > 0) {
+        rt_log("xefg: shutdown summary (presents=%llu, totalGen=%llu)",
+               (unsigned long long)s.presents, (unsigned long long)s.gen_frames.load(std::memory_order_relaxed));
+    }
+    if (s.xell_sleep_calls.load(std::memory_order_relaxed) > 0) {
+        rt_log("xell: shutdown summary (calls=%llu, ok=%llu, err=%llu, markers=%llu)",
+               (unsigned long long)s.xell_sleep_calls.load(std::memory_order_relaxed),
+               (unsigned long long)s.xell_sleep_ok.load(std::memory_order_relaxed),
+               (unsigned long long)s.xell_sleep_err.load(std::memory_order_relaxed),
+               (unsigned long long)s.xell_marker_calls.load(std::memory_order_relaxed));
+    }
     {
         std::unique_lock<std::shared_mutex> xlk(s.xell_mu);
         if (s.xell_ctx && s.fn_xell_destroy) {

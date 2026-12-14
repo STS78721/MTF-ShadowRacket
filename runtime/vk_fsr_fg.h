@@ -10,6 +10,7 @@ extern "C" {
 #endif
 
 typedef struct VkCtx VkCtx;
+typedef struct p_eval_dlss_s p_eval_dlss;
 
 // 1 when AMD FSR FG runtime DLLs are present and a compatible FG provider is available for the active Vulkan GPU.
 int vk_fsr_fg_available(void);
@@ -42,11 +43,22 @@ void vk_fsr_fg_destroy_swapchain(const VkCtx *c, VkSwapchainKHR sc);
 VkResult vk_fsr_fg_acquire_next_image(VkDevice dev, VkSwapchainKHR sc, uint64_t timeout, VkSemaphore sem,
                                       VkFence fence, uint32_t *idx);
 
-// Records present-stage optical-flow RG16F motion vectors + D32F depth proxy, configures FG for frameID, and dispatches
-// ffxDispatchDescFrameGenerationPrepareV2 into cb BEFORE vkQueueSubmit2.
+// Captures deterministic NVN2 engine depth + motion vectors (Tier 1 Hybrid FG) during main-scene EvaluateDlss so AMD
+// FSR-FG bypasses present-stage optical flow completely and uses exact engine geometry data.
+void vk_fsr_fg_capture_nvn2(VkCommandBuffer cb, const p_eval_dlss *p, int depth_inverted);
+
+// Commits the pending Tier 1 NVN2 capture to `frame` strictly AFTER frame's render command buffer has been submitted
+// to gfx_queue and BEFORE PresentJob(frame) is handed to the present thread (prevents cross-thread frame races).
+void vk_fsr_fg_commit_frame(uint64_t frame);
+
+// Records present-stage optical-flow RG16F motion vectors + D32F depth proxy (or consumes Tier 1 NVN2 engine data
+// committed for exact `frame` with 2D HUD protection), snapshots pre-ImGui HUDLessColor when `has_overlay` is set,
+// pauses generation cleanly while `menu_open` is set, configures FG for frameID, and dispatches
+// ffxDispatchDescFrameGenerationPrepareV2 into cb BEFORE vkQueueSubmit2. dst_rect is {x, y, w, h} of the game viewport.
 // present_color enters and leaves in color_layout. Returns 1 on success, 0 on failure.
 int vk_fsr_fg_record_prepare(const VkCtx *c, VkCommandBuffer cb, VkImage present_color, VkImageLayout color_layout,
-                             VkFormat present_fmt, uint32_t w, uint32_t h, float dt_ms, int reset);
+                             VkFormat present_fmt, uint32_t w, uint32_t h, const int dst_rect[4], uint64_t frame,
+                             int has_overlay, int menu_open, float dt_ms, int reset);
 
 // Replacement for vkQueuePresentKHR on an active FFX swapchain (must be called WITHOUT holding vk_queue_lock).
 VkResult vk_fsr_fg_queue_present(VkQueue queue, const VkPresentInfoKHR *pi);
