@@ -20,6 +20,7 @@ extern "C" {
 #include "host.h"
 #include "nvn_api.h"
 #include "vk.h"
+#include "vk_engine_mv.h"
 }
 
 #ifdef _WIN32
@@ -169,6 +170,8 @@ struct FsrFgState {
     bool eng_last_inv_z = true;
     bool last_used_eng = false;
     bool eng_mode_logged = false;
+    bool last_used_emv = false;
+    bool emv_mode_logged = false;
 
     // Monotonic per-frame ID & telemetry
     uint64_t frame_id = 0;
@@ -604,7 +607,7 @@ bool ensure_hudless_locked(FsrFgState &s, const VkCtx *c, uint32_t w, uint32_t h
     ci.arrayLayers = 1;
     ci.samples = VK_SAMPLE_COUNT_1_BIT;
     ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VmaAllocationCreateInfo ai{};
     ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
@@ -972,6 +975,8 @@ void destroy_swapchain_locked(FsrFgState &s, const VkCtx *c, VkSwapchainKHR sc) 
     s.eng_pending_slot = -1;
     s.last_used_eng = false;
     s.eng_mode_logged = false;
+    s.last_used_emv = false;
+    s.emv_mode_logged = false;
     s.eng_hist_count = 0;
     s.was_menu_open = false;
     s.tier1_frames.store(0, std::memory_order_relaxed);
@@ -1181,6 +1186,8 @@ int vk_fsr_fg_create_swapchain(const VkCtx *c, const VkSwapchainCreateInfoKHR *c
     s.eng_pending_slot = -1;
     s.last_used_eng = false;
     s.eng_mode_logged = false;
+    s.last_used_emv = false;
+    s.emv_mode_logged = false;
     s.eng_hist_count = 0;
     s.was_menu_open = false;
     s.tier1_frames.store(0, std::memory_order_relaxed);
@@ -1350,11 +1357,19 @@ int vk_fsr_fg_record_prepare(const VkCtx *c, VkCommandBuffer cb, VkImage present
         }
     }
     const bool use_eng = (eng_idx >= 0);
-    bool do_reset = (reset != 0) || (s.prep_frames == 0) || (use_eng != s.last_used_eng) || s.was_menu_open;
+    VkEngineMvFrame emv{};
+    bool use_emv = false;
+    if (!use_eng && frame > 0) {
+        if (vk_engine_mv_prepare(cb, frame, 0, &emv) && emv.w >= 32 && emv.h >= 32 && emv.w <= w && emv.h <= h) {
+            use_emv = true;
+        }
+    }
+    bool do_reset = (reset != 0) || (s.prep_frames == 0) || (use_eng != s.last_used_eng) ||
+                    (use_emv != s.last_used_emv) || s.was_menu_open;
     s.was_menu_open = false;
 
     int gx = 0, gy = 0, gw = (int)w, gh = (int)h;
-    if (use_eng && dst_rect && dst_rect[2] >= 32 && dst_rect[3] >= 32 &&
+    if ((use_eng || use_emv) && dst_rect && dst_rect[2] >= 32 && dst_rect[3] >= 32 &&
         dst_rect[0] >= 0 && dst_rect[1] >= 0 &&
         dst_rect[0] + dst_rect[2] <= (int)w && dst_rect[1] + dst_rect[3] <= (int)h) {
         gx = dst_rect[0];
@@ -1368,10 +1383,55 @@ int vk_fsr_fg_record_prepare(const VkCtx *c, VkCommandBuffer cb, VkImage present
     constexpr VkPipelineStageFlags2 CS = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     constexpr VkAccessFlags2 RW = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
 
-    // Snapshot pre-ImGui backbuffer into s.hudless when an ImGui overlay (e.g. FPS counter) will be drawn after us
-    // so AMD FSR-FG's official HUDLessColor UI extraction keeps the overlay pixel-locked.
+    // Populate official FFX HUDLessColor:
+    // - On Tier 1 engine-MV frames (use_emv): blit exact zero-HUD 3D scene color (either SR-upscaled T.out or native
+    //   emv.hudless) into s.hudless so AMD FSR-FG extracts BOTH game HUD ("Toss"/Talking Flower/scoreboards) AND ImGui
+    //   overlays cleanly with zero warping/smearing.
+    // - Otherwise when an ImGui overlay will be drawn after us: snapshot pre-ImGui backbuffer.
     bool use_hudless = false;
-    if (has_overlay && ensure_hudless_locked(s, c, w, h, s.sc_fmt)) {
+    bool emv_upscaled_hl = false;
+    if (use_emv && emv.has_hudless && ensure_hudless_locked(s, c, w, h, s.sc_fmt)) {
+        VkImage up_img = VK_NULL_HANDLE;
+        VkImageView up_v = VK_NULL_HANDLE;
+        uint32_t up_w = 0, up_h = 0;
+        const bool has_up = vk_engine_mv_get_upscaled_hudless(frame, &up_img, &up_v, &up_w, &up_h) != 0;
+        emv_upscaled_hl = has_up;
+
+        img_barrier(cb, s.hudless, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ALL, RW, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        if (gx != 0 || gy != 0 || gw != (int)w || gh != (int)h) {
+            VkClearColorValue black = {{0.0f, 0.0f, 0.0f, 1.0f}};
+            VkImageSubresourceRange rng = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(cb, s.hudless, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rng);
+            img_barrier(cb, s.hudless, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        XF, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        }
+
+        VkImage src_hl = has_up ? up_img : emv.hudless;
+        uint32_t src_w = has_up ? up_w : emv.w;
+        uint32_t src_h = has_up ? up_h : emv.h;
+        VkImageLayout src_orig = has_up ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        img_barrier(cb, src_hl, VK_IMAGE_ASPECT_COLOR_BIT, src_orig, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    ALL, RW, XF, VK_ACCESS_2_TRANSFER_READ_BIT);
+        VkImageBlit hb{};
+        hb.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        hb.srcOffsets[0] = {0, 0, 0};
+        hb.srcOffsets[1] = {(int32_t)src_w, (int32_t)src_h, 1};
+        hb.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        hb.dstOffsets[0] = {gx, gy, 0};
+        hb.dstOffsets[1] = {gx + gw, gy + gh, 1};
+        VkFilter hf = (src_w == (uint32_t)gw && src_h == (uint32_t)gh) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+        vkCmdBlitImage(cb, src_hl, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.hudless,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &hb, hf);
+        img_barrier(cb, src_hl, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, src_orig,
+                    XF, VK_ACCESS_2_TRANSFER_READ_BIT, ALL, RW);
+        img_barrier(cb, s.hudless, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT, CS,
+                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        use_hudless = true;
+    } else if (has_overlay && ensure_hudless_locked(s, c, w, h, s.sc_fmt)) {
         if (color_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
             img_barrier(cb, present_color, VK_IMAGE_ASPECT_COLOR_BIT, color_layout,
                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ALL, VK_ACCESS_2_MEMORY_WRITE_BIT, XF,
@@ -1520,6 +1580,39 @@ int vk_fsr_fg_record_prepare(const VkCtx *c, VkCommandBuffer cb, VkImage present
                    e.w, e.h, gx, gy, gw, gh, w, h, (int)e.inv_z, e.mv_scale_x, e.mv_scale_y, (int)use_hud_gate);
         }
         s.tier1_frames.fetch_add(1, std::memory_order_relaxed);
+    } else if (use_emv) {
+        if (emv.reset) do_reset = true;
+        // emv.depth_r32 is always Reverse-Z (1.0 = near, 0.0 = far); ensure FG context matches invZ=1.
+        if (!s.fg_ctx_inv_z) {
+            if (s.sc_ctx) {
+                ffxDispatchDescFrameGenerationSwapChainWaitForPresentsVK wait_d{};
+                wait_d.header.type = FFX_API_DISPATCH_DESC_TYPE_FGSWAPCHAIN_WAIT_FOR_PRESENTS_VK;
+                s.fn_dispatch(&s.sc_ctx, &wait_d.header);
+            }
+            ffxConfigureDescFrameGeneration dis{};
+            dis.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+            dis.swapChain = reinterpret_cast<void *>(s.sc);
+            dis.frameGenerationEnabled = false;
+            dis.frameID = s.frame_id;
+            s.fn_configure(&s.fg_ctx, &dis.header);
+            vk_queue_lock();
+            vkDeviceWaitIdle(c->device);
+            vk_queue_unlock();
+            s.fn_destroy(&s.fg_ctx, nullptr);
+            s.fg_ctx = nullptr;
+            if (!create_best_fg_ctx_locked(s, c, s.sc_w, s.sc_h, s.sc_fmt, true)) return 0;
+            s.frame_id = 0;
+            do_reset = true;
+        }
+        // emv.depth_r32 is already in SHADER_READ_ONLY_OPTIMAL; transition emv.mv from GENERAL -> SHADER_READ_ONLY_OPTIMAL.
+        img_barrier(cb, emv.mv, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, ALL, RW, CS, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        if (!s.emv_mode_logged) {
+            s.emv_mode_logged = true;
+            rt_log("fsr_fg: Tier 1 Native Engine MVs + HUDLessColor active (%ux%u -> rect %d,%d %dx%d on %ux%u, hudless=%d, upscaled_hl=%d)",
+                   emv.w, emv.h, gx, gy, gw, gh, w, h, (int)use_hudless, (int)emv_upscaled_hl);
+        }
+        s.tier1_frames.fetch_add(1, std::memory_order_relaxed);
     } else {
         s.tier3_frames.fetch_add(1, std::memory_order_relaxed);
         if (!init_mv_pipeline_locked(s, c) || !ensure_mv_images_locked(s, c, w, h)) return 0;
@@ -1613,6 +1706,7 @@ int vk_fsr_fg_record_prepare(const VkCtx *c, VkCommandBuffer cb, VkImage present
         s.hist_count++;
     }
     s.last_used_eng = use_eng;
+    s.last_used_emv = use_emv;
     if (do_reset) s.reset_frames.fetch_add(1, std::memory_order_relaxed);
 
     // Compute delta time if caller passed <= 0.
@@ -1638,7 +1732,8 @@ int vk_fsr_fg_record_prepare(const VkCtx *c, VkCommandBuffer cb, VkImage present
     cfg.allowAsyncWorkloads = false;
     cfg.HUDLessColor = use_hudless
                            ? make_ffx_res(s.hudless, s.sc_fmt, w, h,
-                                          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                              VK_IMAGE_USAGE_SAMPLED_BIT,
                                           FFX_API_RESOURCE_STATE_COMPUTE_READ, false)
                            : FfxApiResource{};
     cfg.flags = 0;
@@ -1664,31 +1759,6 @@ int vk_fsr_fg_record_prepare(const VkCtx *c, VkCommandBuffer cb, VkImage present
     prep.frameID = fid;
     prep.flags = 0;
     prep.commandList = cb;
-    if (use_eng) {
-        const auto &e = s.eng[eng_idx];
-        prep.renderSize = {e.w, e.h};
-        prep.jitterOffset = {e.jitter_x, e.jitter_y};
-        prep.motionVectorScale = {e.mv_scale_x, e.mv_scale_y};
-        prep.cameraFar = e.inv_z ? FLT_MAX : 10000.0f;
-        if (use_hud_gate) {
-            prep.depth = make_ffx_res(s.eng_out_depth, VK_FORMAT_R32_SFLOAT, e.w, e.h, su,
-                                      FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
-            prep.motionVectors = make_ffx_res(s.eng_out_mv, VK_FORMAT_R16G16_SFLOAT, e.w, e.h, su,
-                                              FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
-        } else {
-            prep.depth = make_ffx_res(e.depth, e.depth_fmt, e.w, e.h, du, FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
-            prep.motionVectors = make_ffx_res(e.mv, e.mv_fmt, e.w, e.h, mu, FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
-        }
-    } else {
-        prep.renderSize = {w, h};
-        prep.jitterOffset = {0.0f, 0.0f};
-        prep.motionVectorScale = {1.0f, 1.0f};
-        prep.cameraFar = 10000.0f;
-        prep.depth = make_ffx_res(s.depth, VK_FORMAT_D32_SFLOAT, w, h, du, FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
-        prep.motionVectors = make_ffx_res(s.mv, VK_FORMAT_R16G16_SFLOAT, w, h, mu, FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
-    }
-    prep.frameTimeDelta = dt_ms;
-    prep.reset = do_reset;
     prep.cameraNear = 0.1f;
     prep.cameraFovAngleVertical = 0.8726646f;
     prep.viewSpaceToMetersFactor = 1.0f;
@@ -1704,6 +1774,57 @@ int vk_fsr_fg_record_prepare(const VkCtx *c, VkCommandBuffer cb, VkImage present
     prep.cameraForward[0] = 0.0f;
     prep.cameraForward[1] = 0.0f;
     prep.cameraForward[2] = 1.0f;
+
+    if (use_eng) {
+        const auto &e = s.eng[eng_idx];
+        prep.renderSize = {e.w, e.h};
+        prep.jitterOffset = {e.jitter_x, e.jitter_y};
+        prep.motionVectorScale = {e.mv_scale_x, e.mv_scale_y};
+        prep.cameraFar = e.inv_z ? FLT_MAX : 10000.0f;
+        if (use_hud_gate) {
+            prep.depth = make_ffx_res(s.eng_out_depth, VK_FORMAT_R32_SFLOAT, e.w, e.h, su,
+                                      FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
+            prep.motionVectors = make_ffx_res(s.eng_out_mv, VK_FORMAT_R16G16_SFLOAT, e.w, e.h, su,
+                                              FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
+        } else {
+            prep.depth = make_ffx_res(e.depth, e.depth_fmt, e.w, e.h, du, FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
+            prep.motionVectors = make_ffx_res(e.mv, e.mv_fmt, e.w, e.h, mu, FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
+        }
+    } else if (use_emv) {
+        const VkImageUsageFlags emv_u =
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        prep.renderSize = {emv.w, emv.h};
+        prep.jitterOffset = {0.0f, 0.0f};
+        prep.motionVectorScale = {1.0f, 1.0f};
+        prep.depth = make_ffx_res(emv.depth_r32, VK_FORMAT_R32_SFLOAT, emv.w, emv.h, emv_u,
+                                  FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
+        prep.motionVectors = make_ffx_res(emv.mv, VK_FORMAT_R16G16_SFLOAT, emv.w, emv.h, emv_u,
+                                          FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
+        prep.cameraNear = emv.near_plane > 1e-4f ? emv.near_plane : 0.1f;
+        prep.cameraFar = emv.far_plane > prep.cameraNear ? emv.far_plane : FLT_MAX;
+        prep.cameraFovAngleVertical = emv.fov > 0.05f ? emv.fov : 0.8726646f;
+        prep.cameraPosition[0] = emv.cam_pos[0];
+        prep.cameraPosition[1] = emv.cam_pos[1];
+        prep.cameraPosition[2] = emv.cam_pos[2];
+        prep.cameraUp[0] = emv.cam_up[0];
+        prep.cameraUp[1] = emv.cam_up[1];
+        prep.cameraUp[2] = emv.cam_up[2];
+        prep.cameraRight[0] = emv.cam_right[0];
+        prep.cameraRight[1] = emv.cam_right[1];
+        prep.cameraRight[2] = emv.cam_right[2];
+        prep.cameraForward[0] = emv.cam_fwd[0];
+        prep.cameraForward[1] = emv.cam_fwd[1];
+        prep.cameraForward[2] = emv.cam_fwd[2];
+    } else {
+        prep.renderSize = {w, h};
+        prep.jitterOffset = {0.0f, 0.0f};
+        prep.motionVectorScale = {1.0f, 1.0f};
+        prep.cameraFar = 10000.0f;
+        prep.depth = make_ffx_res(s.depth, VK_FORMAT_D32_SFLOAT, w, h, du, FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
+        prep.motionVectors = make_ffx_res(s.mv, VK_FORMAT_R16G16_SFLOAT, w, h, mu, FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
+    }
+    prep.frameTimeDelta = dt_ms;
+    prep.reset = do_reset;
 
     rc = s.fn_dispatch(&s.fg_ctx, &prep.header);
     s.prep_frames++;

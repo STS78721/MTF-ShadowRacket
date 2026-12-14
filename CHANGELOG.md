@@ -4,6 +4,23 @@ All notable changes to **SteelTemple MTF-ShadowRacket** (*Mario Tennis Fever* PC
 
 ---
 
+## [0.4.0] - 2026-12-14
+
+### Tier 1 Native Engine Motion Vectors, Real Reverse-Z Depth & Pre-HUD `HUDLessColor` (#4), Native Internal Resolution & Render Scale
+
+- **Tier 1 Native Engine Motion Vectors, Real Reverse-Z Depth & Pre-HUD `HUDLessColor` (fixes [#4](https://github.com/STS78721/MTF-ShadowRacket/issues/4)):**
+  - Captures Camelot's real 3D camera matrices (`ViewProj` / `View` / `InvView` / `Proj` / camera vectors), converts hardware scene depth to Reverse-Z (`D32_SFLOAT` + `R32_SFLOAT`), and extracts clean pre-HUD 3D scene color (`HUDLessColor`) right before UI passes (`runtime/vk_engine_mv.c`, `engine_depth.comp`, `engine_mv.comp`, `hud_composite.comp`).
+  - Feeds deterministic camera-reprojection + depth-gated dynamic-object motion vectors, real depth, and pre-HUD color directly into **NVIDIA DLSS 4.5 + DLSS-G (2×–6× MFG)**, **AMD FSR 4.1.2 / 3.1 + Native Vulkan FSR-FG**, and **Intel XeSS 2 + XeSS-FG** — delivering crisp, zero-wobble HUDs (scoreboards, Talking Flower, "Toss" prompts) and locked 2× frame generation, with seamless automatic fallback to present-stage optical flow during 2D menus and VP9 cutscenes.
+  - Applies custom Color Presets (`brightness` / `contrast` / `saturation` / `gamma`) identically to `HUDLessColor` (`vk_color_grade_view`) so upscaling, frame generation, and HUD compositing match bit-for-bit across all color presets.
+- **Native Internal Resolution + Temporal Upscaler Presets & Custom Render Scale (`runtime/resolution.c`, `runtime/ov_gfx.c`, `runtime/ui/menu.cpp`, `titles/mtf.json`, `mtf.ini.example`):**
+  - `NS2_RESOLUTION` (`720p`, `900p`, `1080p`, `1440p`, `2160p`), `NS2_UPSCALER_PRESET` (`Native`, `Ultra Quality`, `Quality`, `Balanced`, `Performance`, `Ultra Performance`), and custom `NS2_RENDER_SCALE` (`33%`–`150%`, default `game`) now drive exact Camelot internal render-target sizing and smart backing framebuffer allocation.
+  - Added float32-exact dimension snapping (`mtf_snap_f32_exact`) so swapchain crops and 3D G-buffer/depth targets align to the exact pixel at every preset and render scale, keeping Tier 1 Native Engine Motion Vectors active across every mode.
+  - Exposed **Render Scale** in both the in-game `F1` Menu and `MTFLauncher` (keeping clean `resolution = original` and `render_scale = game` fresh-install defaults).
+- **Runtime Stability (`runtime/platform/win32.c`, `runtime/platform/linux.c`):**
+  - Added 64-bit integer wraparound and region-progress guards in `plat_mem_readable` and `plat_mem_readable_span` on both Windows and Linux.
+
+---
+
 ## [0.3.2] - 2026-12-14
 
 ### All-Court Shadow & Flicker Fixes, Smooth 1440p VP9 Cutscene Playback (#5)

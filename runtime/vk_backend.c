@@ -28,6 +28,7 @@
 #include "host.h"
 #include "nvn_api.h"
 #include "vk.h"
+#include "vk_engine_mv.h"
 #include "vk_exec.h"
 #include "vk_fsr_fg.h"
 #include "vk_xefg.h"
@@ -254,6 +255,7 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
     }
     vk_upload_flush(0);   // an upload vk_texture_get just recorded goes before the blit
     vk_fsr_fg_commit_frame(frame);   // render CB for `frame` is already submitted: publish exact Tier 1 FG slot
+    vk_engine_mv_commit_frame(frame);
     plat_mutex_lock(&pl);
     if (!present_thread) {
         if (!plat_thread_spawn(present_main, NULL, "vk present", 0)) rt_fatal("vk: cannot start the present thread");

@@ -4,7 +4,7 @@
   "display_name": "Mario Tennis Fever",
   "title_id": "0400D4201C6EA000",
   "display_version": "1.1.1",
-  "port_version": "0.3.2",
+  "port_version": "0.4.0",
   "exefs_sha256": {
     "main": "3557c30e0a18e15aedd62f94be66b64de9e31632ed6da250c2f8c2c0ec271171",
     "main.npdm": "6171756a59bf3322620b7f8fe907b51cfe925b14109248cec40cdaea11b62945",

@@ -272,6 +272,7 @@ void res_record_game_surface(uint32_t win_w, uint32_t win_h, int cx, int cy, int
 void res_live_snapshot(unsigned win_sz[2], unsigned crop_sz[2], unsigned out_tgt[2], int *handheld);
 void ff_get_target_resolutions(uint32_t *canvas_w, uint32_t *canvas_h, uint32_t *scene_w, uint32_t *scene_h);
 int res_mtf_lines(void);                                   // NS2_RESOLUTION: MTF frame lines, 0 = the game's own
+int res_mtf_compute_target(uint32_t *out_w, uint32_t *out_h, uint32_t *alloc_w, uint32_t *alloc_h);
 void res_mtf_size(uint32_t *w, uint32_t *h);               // chosen internal WxH, or 0,0 when original
 void res_mtf_target(uint32_t *w, uint32_t *h);             // active supersample target (0,0 = none)
 void res_mtf_base(uint32_t *w, uint32_t *h);               // setter's base frame before supersample

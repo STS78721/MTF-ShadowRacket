@@ -9,6 +9,7 @@
 #include "temporal_mv_spv.h"
 #include "vk.h"
 #include "vk_dlss.h"
+#include "vk_engine_mv.h"
 #include "vk_fsr4.h"
 #include "vk_temporal.h"
 #include "vk_xess.h"
@@ -21,9 +22,9 @@ static struct {
     VkPipeline pipe;
     VkSampler sampler;
 
-    VkImage hist[2], mv, depth, out;
-    VmaAllocation hist_alloc[2], mv_alloc, depth_alloc, out_alloc;
-    VkImageView hist_view[2], mv_view, depth_view, out_view;
+    VkImage hist[2], mv, depth, out, comp;
+    VmaAllocation hist_alloc[2], mv_alloc, depth_alloc, out_alloc, comp_alloc;
+    VkImageView hist_view[2], mv_view, depth_view, out_view, comp_view;
     uint32_t in_w, in_h, out_w, out_h;
     int depth_init, out_init;
     uint64_t hist_count;
@@ -118,6 +119,10 @@ static void free_images(VkCtx *c) {
     if (T.out) vmaDestroyImage(c->vma, T.out, T.out_alloc);
     T.out_view = VK_NULL_HANDLE; T.out = VK_NULL_HANDLE; T.out_alloc = NULL;
 
+    if (T.comp_view) vkDestroyImageView(c->device, T.comp_view, NULL);
+    if (T.comp) vmaDestroyImage(c->vma, T.comp, T.comp_alloc);
+    T.comp_view = VK_NULL_HANDLE; T.comp = VK_NULL_HANDLE; T.comp_alloc = NULL;
+
     T.in_w = T.in_h = T.out_w = T.out_h = 0;
     T.depth_init = T.out_init = 0;
     T.hist_count = 0;
@@ -146,8 +151,11 @@ static int ensure_images(VkCtx *c, uint32_t in_w, uint32_t in_h, uint32_t out_w,
         free_images(c);
     }
     VkImageUsageFlags iu = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
-    VkImageUsageFlags ou = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    VkImageUsageFlags du = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkImageUsageFlags ou = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkImageUsageFlags cu = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VkImageUsageFlags du = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     VkImageUsageFlags mu = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     for (int i = 0; i < 2; i++) {
         if (!make_img(c, in_w, in_h, VK_FORMAT_R8G8B8A8_UNORM, iu, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -158,7 +166,8 @@ static int ensure_images(VkCtx *c, uint32_t in_w, uint32_t in_h, uint32_t out_w,
     }
     if (!make_img(c, in_w, in_h, VK_FORMAT_R16G16_SFLOAT, mu, VK_IMAGE_ASPECT_COLOR_BIT, &T.mv, &T.mv_alloc, &T.mv_view) ||
         !make_img(c, in_w, in_h, VK_FORMAT_D32_SFLOAT, du, VK_IMAGE_ASPECT_DEPTH_BIT, &T.depth, &T.depth_alloc, &T.depth_view) ||
-        !make_img(c, out_w, out_h, VK_FORMAT_R8G8B8A8_UNORM, ou, VK_IMAGE_ASPECT_COLOR_BIT, &T.out, &T.out_alloc, &T.out_view)) {
+        !make_img(c, out_w, out_h, VK_FORMAT_R8G8B8A8_UNORM, ou, VK_IMAGE_ASPECT_COLOR_BIT, &T.out, &T.out_alloc, &T.out_view) ||
+        !make_img(c, out_w, out_h, VK_FORMAT_R8G8B8A8_UNORM, cu, VK_IMAGE_ASPECT_COLOR_BIT, &T.comp, &T.comp_alloc, &T.comp_view)) {
         free_images(c);
         return 0;
     }
@@ -174,7 +183,7 @@ static int ensure_images(VkCtx *c, uint32_t in_w, uint32_t in_h, uint32_t out_w,
 
 int vk_temporal_present(VkCommandBuffer cb, VkImage src, VkImageLayout src_layout, VkFormat src_fmt,
                         const int src_rect[4], VkImage dst, const int dst_rect[4], uint32_t sw_w, uint32_t sw_h,
-                        uint32_t frame_id, int menu_open) {
+                        uint32_t frame_id, uint64_t game_frame, int menu_open) {
     (void)src_fmt;
     if (!cb || !src || !dst || !src_rect || !dst_rect) return 0;
     // Skip when the title already ran native engine NVN2 EvaluateDlss for this exact frame.
@@ -212,16 +221,6 @@ int vk_temporal_present(VkCommandBuffer cb, VkImage src, VkImageLayout src_layou
     const VkPipelineStageFlags2 CS = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     const VkAccessFlags2 RW = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
 
-    if (!T.depth_init) {
-        img_barrier(cb, T.depth, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    ALL, 0, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        VkClearDepthStencilValue zv = {.depth = 0.5f, .stencil = 0};
-        VkImageSubresourceRange dr = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
-        vkCmdClearDepthStencilImage(cb, T.depth, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zv, 1, &dr);
-        img_barrier(cb, T.depth, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                    XF, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL, RW);
-        T.depth_init = 1;
-    }
     if (!T.out_init) {
         img_barrier(cb, T.out, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                     ALL, 0, ALL, RW);
@@ -232,6 +231,8 @@ int vk_temporal_present(VkCommandBuffer cb, VkImage src, VkImageLayout src_layou
     int prev = cur ^ 1;
     int reset = (T.hist_count == 0);
 
+    // Always capture current game-final picture into T.hist[cur] (used as game_final for HUD compositing on
+    // Tier 1 engine-MV frames and keeps history warm for instant 2D menu transitions).
     if (src_layout == VK_IMAGE_LAYOUT_GENERAL) {
         img_barrier(cb, src, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
                     ALL, VK_ACCESS_2_MEMORY_WRITE_BIT, XF, VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -250,6 +251,133 @@ int vk_temporal_present(VkCommandBuffer cb, VkImage src, VkImageLayout src_layou
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT, CS,
                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 
+    // Tier 1 Native Engine Motion Vectors + Real Reverse-Z Depth + Zero-HUD HUDLessColor (vk_engine_mv.c).
+    VkEngineMvFrame eng;
+    memset(&eng, 0, sizeof eng);
+    int dlss_hybrid_mv = (want_dlss_fg && !want_fsr4 && !want_xess) ? 1 : 0;
+    int eng_ok = vk_engine_mv_prepare(cb, game_frame, dlss_hybrid_mv, &eng);
+    int use_eng = eng_ok && eng.has_hudless && eng.w == in_w && eng.h == in_h;
+
+    if (use_eng) {
+        int exact_sw = (out_w == sw_w && out_h == sw_h && dst_rect[0] == 0 && dst_rect[1] == 0);
+        int sr_ok = 0, fg_tagged = 0;
+
+        if (want_dlss_sr || want_fsr4 || want_xess) {
+            img_barrier(cb, eng.hudless, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_IMAGE_LAYOUT_GENERAL, ALL, RW, ALL, RW);
+            if (want_dlss_sr) {
+                sr_ok = vk_dlss_eval_present(cb, eng.hudless, eng.hudless_view, VK_FORMAT_R8G8B8A8_UNORM, in_w, in_h,
+                                             T.out, T.out_view, VK_FORMAT_R8G8B8A8_UNORM, out_w, out_h,
+                                             eng.depth_d32, eng.depth_d32_view, eng.mv, eng.mv_view,
+                                             eng.reset, want_dlss_fg, frame_id, &eng, exact_sw);
+                if (sr_ok && want_dlss_fg) fg_tagged = 1;
+            } else if (want_fsr4) {
+                sr_ok = vk_fsr4_eval_present(cb, eng.hudless, VK_FORMAT_R8G8B8A8_UNORM, in_w, in_h,
+                                             T.out, VK_FORMAT_R8G8B8A8_UNORM, out_w, out_h,
+                                             eng.depth_d32, eng.mv, eng.reset, frame_id);
+            } else if (want_xess) {
+                sr_ok = vk_xess_eval_present(cb, eng.hudless, eng.hudless_view, VK_FORMAT_R8G8B8A8_UNORM, in_w, in_h,
+                                             T.out, T.out_view, VK_FORMAT_R8G8B8A8_UNORM, out_w, out_h,
+                                             eng.depth_d32, eng.depth_d32_view, eng.mv, eng.mv_view,
+                                             eng.reset, frame_id);
+            }
+            // Restore eng.hudless to SHADER_READ_ONLY_OPTIMAL for HUD composite + next frame's uPrevColor.
+            img_barrier(cb, eng.hudless, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, ALL, RW, ALL, RW);
+        }
+
+        if (want_dlss_fg && !fg_tagged) {
+            VkImage hl_img = VK_NULL_HANDLE;
+            VkImageView hl_v = VK_NULL_HANDLE;
+            uint32_t hl_w = 0, hl_h = 0;
+            int hl_is_eng = 0;
+            if (exact_sw && sr_ok) {
+                // T.out is already out_w x out_h (== sw_w x sw_h) in GENERAL with zero-HUD SR output!
+                hl_img = T.out;
+                hl_v = T.out_view;
+                hl_w = out_w;
+                hl_h = out_h;
+            } else if (exact_sw && eng.w == sw_w && eng.h == sw_h) {
+                img_barrier(cb, eng.hudless, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_IMAGE_LAYOUT_GENERAL, ALL, RW, ALL, RW);
+                hl_img = eng.hudless;
+                hl_v = eng.hudless_view;
+                hl_w = eng.w;
+                hl_h = eng.h;
+                hl_is_eng = 1;
+            } else if (exact_sw) {
+                // Scale zero-HUD eng.hudless into T.out (sw_w x sw_h) so Streamline gets full swapchain HUDLessColor.
+                img_barrier(cb, eng.hudless, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ALL, RW, XF, VK_ACCESS_2_TRANSFER_READ_BIT);
+                img_barrier(cb, T.out, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ALL, RW, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                VkImageBlit hlb = {
+                    .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                    .srcOffsets = {{0, 0, 0}, {(int32_t)eng.w, (int32_t)eng.h, 1}},
+                    .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                    .dstOffsets = {{0, 0, 0}, {(int32_t)out_w, (int32_t)out_h, 1}},
+                };
+                vkCmdBlitImage(cb, eng.hudless, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, T.out,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &hlb, VK_FILTER_LINEAR);
+                img_barrier(cb, eng.hudless, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, XF, VK_ACCESS_2_TRANSFER_READ_BIT, ALL, RW);
+                img_barrier(cb, T.out, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            VK_IMAGE_LAYOUT_GENERAL, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL, RW);
+                hl_img = T.out;
+                hl_v = T.out_view;
+                hl_w = out_w;
+                hl_h = out_h;
+            }
+            vk_dlss_tag_fg_present(cb, eng.depth_d32, eng.depth_d32_view, eng.mv, eng.mv_view,
+                                   eng.w, eng.h, sw_w, sw_h, eng.reset, frame_id, &eng,
+                                   hl_img, hl_v, VK_FORMAT_R8G8B8A8_UNORM, hl_w, hl_h);
+            if (hl_is_eng) {
+                img_barrier(cb, eng.hudless, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, ALL, RW, ALL, RW);
+            }
+        }
+
+        T.hist_count++;
+        if (!sr_ok) return 0;
+
+        // Publish upscaled zero-HUD output so AMD FSR-FG on the same frame gets exact output-res HUDLessColor.
+        vk_engine_mv_set_upscaled_hudless(game_frame, T.out, T.out_view, out_w, out_h);
+
+        // Composite crisp native game HUD onto the upscaled HUDLessColor (T.out -> T.comp -> dst).
+        img_barrier(cb, T.out, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, ALL, RW, CS, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        img_barrier(cb, T.comp, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_GENERAL, ALL, RW, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        vk_engine_mv_composite_hud(cb, T.out_view, T.hist_view[cur], eng.hudless_view, T.comp_view, out_w, out_h);
+        img_barrier(cb, T.comp, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    XF, VK_ACCESS_2_TRANSFER_READ_BIT);
+        VkImageBlit ob = {
+            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .srcOffsets = {{0, 0, 0}, {(int32_t)out_w, (int32_t)out_h, 1}},
+            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .dstOffsets = {{dst_rect[0], dst_rect[1], 0}, {dst_rect[0] + ow, dst_rect[1] + oh, 1}},
+        };
+        vkCmdBlitImage(cb, T.comp, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       1, &ob, VK_FILTER_NEAREST);
+        // Leave T.out in GENERAL for vk_fsr_fg HUDLessColor blit & next frame's SR output.
+        img_barrier(cb, T.out, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_IMAGE_LAYOUT_GENERAL, CS, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, ALL, RW);
+        return 1;
+    }
+
+    // Fallback (2D menus, VP9 cutscenes, or supersampling downscale): present-stage optical flow (temporal_mv.comp).
+    if (!T.depth_init) {
+        img_barrier(cb, T.depth, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    ALL, 0, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkClearDepthStencilValue zv = {.depth = 0.5f, .stencil = 0};
+        VkImageSubresourceRange dr = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+        vkCmdClearDepthStencilImage(cb, T.depth, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zv, 1, &dr);
+        img_barrier(cb, T.depth, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                    XF, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL, RW);
+        T.depth_init = 1;
+    }
+
     // Compute pixel-space RG16F optical-flow motion vectors (prev - cur).
     img_barrier(cb, T.mv, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                 ALL, RW, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
@@ -265,7 +393,7 @@ int vk_temporal_present(VkCommandBuffer cb, VkImage src, VkImageLayout src_layou
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &mi},
     };
-    uint32_t mv_mode = reset ? 1u : ((want_dlss_fg && !want_fsr4 && !want_xess) ? 2u : 0u);
+    uint32_t mv_mode = reset ? 1u : (dlss_hybrid_mv ? 2u : 0u);
     struct {
         uint32_t w, h, reset;
         float flow_scale;
@@ -285,7 +413,7 @@ int vk_temporal_present(VkCommandBuffer cb, VkImage src, VkImageLayout src_layou
     if (want_dlss_sr) {
         sr_ok = vk_dlss_eval_present(cb, T.hist[cur], T.hist_view[cur], VK_FORMAT_R8G8B8A8_UNORM, in_w, in_h,
                                      T.out, T.out_view, VK_FORMAT_R8G8B8A8_UNORM, out_w, out_h,
-                                     T.depth, T.depth_view, T.mv, T.mv_view, reset, want_dlss_fg, frame_id);
+                                     T.depth, T.depth_view, T.mv, T.mv_view, reset, want_dlss_fg, frame_id, NULL, 0);
         if (sr_ok && want_dlss_fg) fg_tagged = 1;
     } else if (want_fsr4) {
         sr_ok = vk_fsr4_eval_present(cb, T.hist[cur], VK_FORMAT_R8G8B8A8_UNORM, in_w, in_h,
@@ -298,7 +426,8 @@ int vk_temporal_present(VkCommandBuffer cb, VkImage src, VkImageLayout src_layou
     }
 
     if (want_dlss_fg && !fg_tagged) {
-        vk_dlss_tag_fg_present(cb, T.depth, T.depth_view, T.mv, T.mv_view, in_w, in_h, sw_w, sw_h, reset, frame_id);
+        vk_dlss_tag_fg_present(cb, T.depth, T.depth_view, T.mv, T.mv_view, in_w, in_h, sw_w, sw_h, reset, frame_id,
+                               NULL, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_FORMAT_UNDEFINED, 0, 0);
     }
 
     // Leave hist[cur] in SHADER_READ_ONLY_OPTIMAL for next frame's uPrev sample.

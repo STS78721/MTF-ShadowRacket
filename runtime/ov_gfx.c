@@ -87,25 +87,25 @@ static void ov_open_display(Cpu *c) {
 static void mtf_promote_max_framebuffer(Cpu *c) {
     const RtGameProfile *gp = game_profile();
     if (!gp || !gp->short_name || strcmp(gp->short_name, "mtf") != 0) return;
-    uint32_t tw = 0, th = 0;
-    res_mtf_size(&tw, &th);
+    uint32_t rw = 0, rh = 0, aw = 0, ah = 0;
+    if (!res_mtf_compute_target(&rw, &rh, &aw, &ah)) return;
     uint64_t out_addr = arg_x(c, 0);
-    if (th <= 1440 || out_addr <= 0xe8ull) return;
+    if (ah <= 1440 || out_addr <= 0xe8ull) return;
     uint64_t self = out_addr - 0xe8ull;
     if (!plat_mem_readable(self + 0x108ull, 8)) return;
     uint32_t *self_w = (uint32_t *)(uintptr_t)(self + 0x108ull);
     uint32_t *self_h = (uint32_t *)(uintptr_t)(self + 0x10cull);
     if (*self_w != 2560u || *self_h != 1440u) return;
-    *self_w = tw;
-    *self_h = th;
+    *self_w = aw;
+    *self_h = ah;
     static const uint64_t got_addrs[4] = {0x700255ede8ull, 0x700255edf0ull, 0x7002560a30ull, 0x7002560468ull};
-    const uint32_t vals[4] = {tw, th, tw / 2u, th / 2u};
+    const uint32_t vals[4] = {aw, ah, aw / 2u, ah / 2u};
     for (int i = 0; i < 4; i++) {
         if (!plat_mem_readable(got_addrs[i], 8)) continue;
         uint64_t ptr = *(const uint64_t *)(uintptr_t)got_addrs[i];
         if (ptr && plat_mem_readable(ptr, 4)) *(uint32_t *)(uintptr_t)ptr = vals[i];
     }
-    rt_log("resolution: MTF max framebuffer promoted 2560x1440 -> %ux%u", tw, th);
+    rt_log("resolution: MTF max framebuffer promoted 2560x1440 -> %ux%u (target %ux%u)", aw, ah, rw, rh);
 }
 
 static void ov_create_layer(Cpu *c) {

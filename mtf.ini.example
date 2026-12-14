@@ -45,6 +45,8 @@ color_preset = default
 [graphics]
 # resolution: original (Switch 2 baseline, default), 720, 900, 1080, 1440, 2160 (4K)
 resolution = original
+# render_scale: game (follows upscaler_preset / resolution), or explicit 33..150 (%)
+render_scale = game
 aniso = 16
 
 [frame rate]

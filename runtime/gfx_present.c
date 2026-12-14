@@ -1284,7 +1284,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     int upscaler_done = vk_temporal_present(cb, psrc,
                                             general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                             pfmt, prect, dst, to, g_sc_ext.width, g_sc_ext.height, pres_fid,
-                                            menu_is_open());
+                                            explicit_frame, menu_is_open());
     if (!upscaler_done && general &&
         (!strcmp(cfg_upscaler, "smrs") || !strcmp(cfg_upscaler, "fsr") || !strcmp(cfg_upscaler, "dlss") ||
          !strcmp(cfg_upscaler, "fsr4") || !strcmp(cfg_upscaler, "fsr3") || !strcmp(cfg_upscaler, "xess"))) {
@@ -1320,7 +1320,8 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     // Capture clean game picture (before ImGui overlay) into Intel XeSS-FG, AMD Native FSR-FG, or GPU optical-flow FG.
     int fg_ready = 0, fg_prev = -1, fg_cur = -1;
     if (g_xefg_mode) {
-        vk_xefg_record_mv(cb, c, dst, last, last_stage, last_write, xf_slot, g_sc_ext.width, g_sc_ext.height, &xf_reset);
+        vk_xefg_record_mv(cb, c, dst, last, last_stage, last_write, xf_slot, g_sc_ext.width, g_sc_ext.height,
+                          explicit_frame, &xf_reset);
         __atomic_store_n(&g_fg_hist_ready, 0, __ATOMIC_RELAXED);
         last = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         last_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;

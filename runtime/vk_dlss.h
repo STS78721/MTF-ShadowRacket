@@ -7,6 +7,7 @@
 
 typedef struct VkCtx VkCtx;
 typedef struct p_eval_dlss_s p_eval_dlss;
+typedef struct VkEngineMvFrame VkEngineMvFrame;
 
 // 1 when user requested NVIDIA DLSS upscaling or NVIDIA DLSS Frame Generation at start.
 int vk_dlss_wanted(void);
@@ -63,6 +64,8 @@ void vk_dlss_notify_external_present(VkQueue queue, VkSwapchainKHR sc, int after
 int vk_dlss_eval_present(VkCommandBuffer cb, VkImage in_img, VkImageView in_v, VkFormat in_fmt, uint32_t in_w,
                          uint32_t in_h, VkImage out_img, VkImageView out_v, VkFormat out_fmt, uint32_t out_w,
                          uint32_t out_h, VkImage dep_img, VkImageView dep_v, VkImage mv_img, VkImageView mv_v,
-                         int reset, int tag_fg, uint32_t frame_id);
+                         int reset, int tag_fg, uint32_t frame_id, const VkEngineMvFrame *eng, int tag_out_as_hudless);
 int vk_dlss_tag_fg_present(VkCommandBuffer cb, VkImage dep_img, VkImageView dep_v, VkImage mv_img, VkImageView mv_v,
-                           uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, int reset, uint32_t frame_id);
+                           uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, int reset, uint32_t frame_id,
+                           const VkEngineMvFrame *eng, VkImage hl_img, VkImageView hl_v, VkFormat hl_fmt,
+                           uint32_t hl_w, uint32_t hl_h);

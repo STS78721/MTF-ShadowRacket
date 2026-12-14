@@ -46,11 +46,11 @@ int vk_xefg_begin_frame(const VkCtx *c, uint32_t *out_slot, VkImage *out_img, Vk
                         VkSemaphore *out_wait_sem, uint64_t *out_wait_val,
                         VkSemaphore *out_sig_sem, uint64_t *out_sig_val, int *out_was_released);
 
-// Computes present-stage GPU optical-flow RG16F motion vectors (temporal_mv.comp) into shared mv[slot] and clears
-// shared depth proxy once, leaving dst in VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL.
+// Populates shared mv[slot] and depth[slot] using Tier 1 native engine MVs/depth when available (falling back to
+// present-stage optical flow on 2D menus/cutscenes), leaving dst in VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL.
 void vk_xefg_record_mv(VkCommandBuffer cb, const VkCtx *c, VkImage dst, VkImageLayout dst_layout,
                        VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_write,
-                       uint32_t slot, uint32_t w, uint32_t h, int *out_reset);
+                       uint32_t slot, uint32_t w, uint32_t h, uint64_t frame, int *out_reset);
 
 // Releases shared color image dst to VK_QUEUE_FAMILY_EXTERNAL in VK_IMAGE_LAYOUT_GENERAL before signaling shared_sem.
 void vk_xefg_record_release(VkCommandBuffer cb, const VkCtx *c, VkImage dst, VkImageLayout dst_layout,

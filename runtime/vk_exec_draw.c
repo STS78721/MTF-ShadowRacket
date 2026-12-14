@@ -223,6 +223,7 @@ static void cb_done(void *arg) {   // completion thread
 }
 
 void vk_exec_draw_new_cb(void) { memset(&B, 0, sizeof B); }
+void vk_exec_draw_invalidate_compute(void) { B.pipe[1] = VK_NULL_HANDLE; }
 
 // Flush host writes to transient scratch chunks before submission (a no-op on HOST_COHERENT memory).
 // Only touches the CbRes owned by the active recording `fence`, and clears `cur` when the submission ends so

@@ -12,6 +12,6 @@ typedef struct VkCtx VkCtx;
 // VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), or 0 if the caller should run its normal spatial upscaler / blit.
 int vk_temporal_present(VkCommandBuffer cb, VkImage src, VkImageLayout src_layout, VkFormat src_fmt,
                         const int src_rect[4], VkImage dst, const int dst_rect[4], uint32_t sw_w, uint32_t sw_h,
-                        uint32_t frame_id, int menu_open);
+                        uint32_t frame_id, uint64_t game_frame, int menu_open);
 
 void vk_temporal_shutdown(VkCtx *c);

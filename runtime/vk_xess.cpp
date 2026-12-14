@@ -768,8 +768,8 @@ int vk_xess_eval_present(VkCommandBuffer cb, VkImage in_img, VkImageView in_v, V
     x.eval_frames++;
     x.last_eval_frame = fidx;
     if (x.eval_frames == 1 || (x.eval_frames % 600) == 0) {
-        rt_log("xess: Intel XeSS %s active (present-stage %ux%u -> %ux%u, frames=%llu)", x.ver_str,
-               in_w, in_h, out_w, out_h, (unsigned long long)x.eval_frames);
+        rt_log("xess: Intel XeSS %s active (present-stage %ux%u -> %ux%u, qual=%d, frames=%llu)", x.ver_str,
+               in_w, in_h, out_w, out_h, (int)qual, (unsigned long long)x.eval_frames);
     }
     return 1;
 }

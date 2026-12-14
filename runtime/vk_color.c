@@ -183,6 +183,32 @@ VkImage vk_color_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat
     return C.img;
 }
 
+int vk_color_adjusting(void) { return adjusting(); }
+
+int vk_color_grade_view(VkCommandBuffer cb, VkImageView src_view, VkImageLayout src_layout, VkImageView dst_f16_view,
+                        uint32_t w, uint32_t h) {
+    if (!cb || !src_view || !dst_f16_view || !w || !h || !adjusting()) return 0;
+    VkCtx *c = vk_ctx();
+    if (!c || !c->device) return 0;
+    if (!C.tried) init(c);
+    if (!C.ok) return 0;
+    VkDescriptorImageInfo ii = {C.sampler, src_view, src_layout};
+    VkDescriptorImageInfo oi = {VK_NULL_HANDLE, dst_f16_view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet wset[2] = {
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &oi},
+    };
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, C.pipe);
+    rec_push(C.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, C.layout, 0, 2, wset);
+    struct { int32_t offset[2], size[2]; float adj[4]; } pc = {{0, 0}, {(int32_t)w, (int32_t)h},
+                                                              {C.adj[0], C.adj[1], C.adj[2], C.adj[3]}};
+    vkCmdPushConstants(cb, C.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vkCmdDispatch(cb, (w + 7u) / 8u, (h + 7u) / 8u, 1);
+    return 1;
+}
+
 void vk_color_release(void) {
     VkCtx *c = vk_ctx();
     for (int i = 0; i < SLOTS; i++)

@@ -242,21 +242,21 @@ void res_init(void) {
     if (!game_profile_has(GAME_QUIRK_TOTK_PATCH_RES)) {
         const RtGameProfile *gp = game_profile();
         int is_mtf = (gp->short_name && !strcmp(gp->short_name, "mtf"));
-        int lines = mtf_latch_boot_lines();
+        (void)mtf_latch_boot_lines();
         rt_log("resolution: Universal NS2 live hooks active for %s (Docked %ux%u, Handheld %ux%u)",
                gp->display_name, gp->docked_w, gp->docked_h, gp->handheld_w, gp->handheld_h);
         if (is_mtf) {
             int mtf_res = rt_patch_set("mtf_res");
-            if (lines > 0) {
-                uint32_t tw = ((uint32_t)lines * 16u / 9u) & ~1u;
-                uint32_t th = (uint32_t)lines & ~1u;
-                uint32_t packed = (th << 16) | tw;
+            uint32_t rw = 0, rh = 0, aw = 0, ah = 0;
+            if (res_mtf_compute_target(&rw, &rh, &aw, &ah)) {
+                uint32_t packed = (rh << 16) | rw;
                 if (mtf_res >= 0) {
                     memcpy(rt_patch_page() + 64, &packed, sizeof packed);
                     rt_patch_switch(mtf_res, 1);
                 }
-                rt_log("resolution: MTF internal frame %d lines (%ux%u, 16:9); Original keeps the console size", lines,
-                       tw, th);
+                rt_log("resolution: MTF internal target %ux%u (alloc %ux%u, NS2_RESOLUTION=%s, upscaler=%s/%s, render_scale=%s)",
+                       rw, rh, aw, ah, cfg_value("NS2_RESOLUTION"), cfg_value("NS2_UPSCALER"),
+                       cfg_value("NS2_UPSCALER_PRESET"), cfg_value("NS2_RENDER_SCALE"));
             } else {
                 if (mtf_res >= 0) rt_patch_switch(mtf_res, 0);
                 rt_log("resolution: MTF internal frame unchanged (NS2_RESOLUTION=original)");
@@ -366,15 +366,14 @@ void res_display_size(unsigned out[2]) {
         }
         return;
     }
-    uint32_t tw = 0, th = 0;
-    res_mtf_size(&tw, &th);
-    if (tw && th) {
-        out[0] = tw;
-        out[1] = th;
-        return;
-    }
     const RtGameProfile *gp = game_profile();
     if (gp && gp->short_name && !strcmp(gp->short_name, "mtf")) {
+        uint32_t rw = 0, rh = 0;
+        if (res_mtf_compute_target(&rw, &rh, NULL, NULL) && rw && rh) {
+            out[0] = rw;
+            out[1] = rh;
+            return;
+        }
         uint32_t cw = __atomic_load_n(&g_live_crop_w, __ATOMIC_RELAXED);
         uint32_t ch = __atomic_load_n(&g_live_crop_h, __ATOMIC_RELAXED);
         if (cw >= 640 && ch >= 360) {
@@ -382,6 +381,13 @@ void res_display_size(unsigned out[2]) {
             out[1] = ch;
             return;
         }
+    }
+    uint32_t tw = 0, th = 0;
+    res_mtf_size(&tw, &th);
+    if (tw && th) {
+        out[0] = tw;
+        out[1] = th;
+        return;
     }
     out[0] = gp->docked_w;
     out[1] = gp->docked_h;
@@ -537,24 +543,194 @@ static int mtf_is_frame_dim(uint32_t w, uint32_t h) {
     return 0;
 }
 
+// Snap (rw, rh) to the nearest even 16:9 size whose Camelot float32 RT scale `floor(alloc * (rh / alloc_h))`
+// evaluates back to the exact same even (rw, rh) with zero 1-pixel truncation mismatch between swapchain crop
+// and 3D G-buffer/depth (required for Tier 1 Native Engine Motion Vectors `eng.w == in_w && eng.h == in_h`).
+static void mtf_snap_f32_exact(uint32_t *rw_p, uint32_t *rh_p, uint32_t *aw_p, uint32_t *ah_p) {
+    uint32_t rw = *rw_p, rh = *rh_p;
+    uint32_t aw = (rw > 2560u || rh > 1440u) ? 3840u : 2560u;
+    uint32_t ah = (rw > 2560u || rh > 1440u) ? 2160u : 1440u;
+    float r = (float)rh / (float)ah;
+    uint32_t rt_w = (uint32_t)((float)aw * r);
+    uint32_t rt_h = (uint32_t)((float)ah * r);
+    if (rt_w == rw && rt_h == rh && (rw & 1u) == 0 && (rh & 1u) == 0) {
+        *aw_p = aw;
+        *ah_p = ah;
+        return;
+    }
+    for (int delta = 0; delta < 40; delta++) {
+        for (int sgn = 1; sgn >= -1; sgn -= 2) {
+            int h = (int)rh + sgn * delta;
+            if (h < 360 || h > 2160 || (h & 1)) continue;
+            uint32_t a_h = (h > 1440) ? 2160u : 1440u;
+            uint32_t a_w = (h > 1440) ? 3840u : 2560u;
+            float fr = (float)h / (float)a_h;
+            uint32_t tw = (uint32_t)((float)a_w * fr);
+            uint32_t th = (uint32_t)((float)a_h * fr);
+            double ideal_w = (double)h * 16.0 / 9.0;
+            if (th == (uint32_t)h && (tw & 1u) == 0 && fabs((double)tw - ideal_w) <= 2.0) {
+                *rw_p = tw;
+                *rh_p = th;
+                *aw_p = a_w;
+                *ah_p = a_h;
+                return;
+            }
+            if (delta == 0) break;
+        }
+    }
+    *aw_p = aw;
+    *ah_p = ah;
+}
+
+// Compute MTF's exact internal 3D + swapchain crop target from NS2_RESOLUTION, NS2_RENDER_SCALE, NS2_UPSCALER,
+// and NS2_UPSCALER_PRESET — mirroring SMPJ-DiceBreaker's smpj_compute_target() ratio table 1-to-1.
+int res_mtf_compute_target(uint32_t *out_w, uint32_t *out_h, uint32_t *alloc_w, uint32_t *alloc_h) {
+    const RtGameProfile *gp = game_profile();
+    if (!gp || !gp->short_name || strcmp(gp->short_name, "mtf") != 0) return 0;
+
+    int lines = res_mtf_lines();
+    const char *rs = cfg_value("NS2_RENDER_SCALE");
+    int custom_rs = rs && strcmp(rs, "game") != 0;
+    const char *up = cfg_value("NS2_UPSCALER");
+    int want_temporal = up && (!strcmp(up, "dlss") || !strcmp(up, "fsr4") || !strcmp(up, "fsr3") || !strcmp(up, "xess"));
+
+    if (lines <= 0 && !custom_rs) return 0;
+
+    const char *op = cfg_value("NS2_OPERATION_MODE");
+    int hh = op && !strcmp(op, "handheld");
+    uint32_t ch = (lines > 0) ? ((uint32_t)lines & ~1u) : (hh ? 1080u : 1440u);
+    uint32_t cw = (lines > 0) ? (((ch * 16u) / 9u) & ~1u) : (hh ? 1920u : 2560u);
+
+    uint32_t rw = cw, rh = ch;
+    if (custom_rs) {
+        int pct = atoi(rs);
+        if (pct < 33) pct = 33;
+        if (pct > 200) pct = 200;
+        rw = (uint32_t)((uint64_t)cw * (uint64_t)pct / 100ull);
+        rh = (uint32_t)((uint64_t)ch * (uint64_t)pct / 100ull);
+    } else if (want_temporal) {
+        const char *pre = cfg_value("NS2_UPSCALER_PRESET");
+        if (pre && !strcmp(pre, "ultra_performance")) {
+            rw = cw / 3u; rh = ch / 3u;
+        } else if (pre && !strcmp(pre, "performance")) {
+            rw = cw / 2u; rh = ch / 2u;
+        } else if (pre && !strcmp(pre, "balanced")) {
+            rw = (cw * 10u) / 17u; rh = (ch * 10u) / 17u;
+        } else if (pre && !strcmp(pre, "quality")) {
+            rw = (cw * 2u) / 3u; rh = (ch * 2u) / 3u;
+        } else if (pre && !strcmp(pre, "ultra_quality")) {
+            rw = (cw * 10u) / 13u; rh = (ch * 10u) / 13u;
+        }
+        // "native" (DLAA / Native AA) keeps rw = cw, rh = ch (100%)
+    }
+
+    if (rw < 640u) rw = 640u;
+    if (rh < 360u) rh = 360u;
+    if (rw > 3840u) rw = 3840u;
+    if (rh > 2160u) rh = 2160u;
+    rw &= ~1u;
+    rh &= ~1u;
+
+    uint32_t aw = 2560u, ah = 1440u;
+    mtf_snap_f32_exact(&rw, &rh, &aw, &ah);
+    if (out_w) *out_w = rw;
+    if (out_h) *out_h = rh;
+    if (alloc_w) *alloc_w = aw;
+    if (alloc_h) *alloc_h = ah;
+    return 1;
+}
+
 extern void __real_f_700205e8fc(Cpu *c) __attribute__((weak));
 
-static void mtf_disable_shrink(int lines) {
+static void mtf_prep_resolution_flags(uint32_t rw, uint32_t rh) {
     if (plat_mem_readable(0x7002560000ull + 0xef0ull, 8)) {
         uint64_t scale_ptr = LD64(0x7002560000ull + 0xef0ull);
         if (scale_ptr && plat_mem_readable(scale_ptr, 4) && LD32(scale_ptr) != 0)
             ST32(scale_ptr, 0);
     }
     // subsdk0 f_700205e8fc checks bit 3 of 0x7004cc09e5 to unlock MTF's native 3840x2160 (0x08700f00) path;
-    // without it the engine renders at 2560x1440 (exact 1.5x Quality input for 4K DLSS / FSR 4 / XeSS 2).
-    const char *up = cfg_value("NS2_UPSCALER");
-    const char *pre = cfg_value("NS2_UPSCALER_PRESET");
-    int want_temporal_up = up && (!strcmp(up, "dlss") || !strcmp(up, "fsr4") || !strcmp(up, "fsr3") || !strcmp(up, "xess")) &&
-                           (!pre || strcmp(pre, "native") != 0);
-    if (lines >= 2160 && !want_temporal_up && plat_mem_readable(0x7004cc09e5ull, 1)) {
+    // enable it strictly when internal target is full 3840x2160, and keep it clear otherwise.
+    if (plat_mem_readable(0x7004cc09e5ull, 1)) {
         uint8_t flags = LD8(0x7004cc09e5ull);
-        if ((flags & 0x08u) == 0) ST8(0x7004cc09e5ull, (uint32_t)(flags | 0x08u));
+        int want_4k = (rw >= 3840u && rh >= 2160u);
+        if (want_4k && (flags & 0x08u) == 0) ST8(0x7004cc09e5ull, (uint32_t)(flags | 0x08u));
+        else if (!want_4k && (flags & 0x08u) != 0) ST8(0x7004cc09e5ull, (uint32_t)(flags & ~0x08u));
     }
+}
+
+static void mtf_invoke_rt_resize_and_crop(Cpu *c, uint32_t rw, uint32_t rh, int do_rt_resize) {
+    uint64_t saved_x[31];
+    u128 saved_v[32];
+    uint64_t saved_pc = c->pc, saved_sp = c->sp;
+    uint32_t saved_nzcv = c->nzcv;
+    memcpy(saved_x, c->x, sizeof saved_x);
+    memcpy(saved_v, c->v, sizeof saved_v);
+
+    if (do_rt_resize && plat_mem_readable(0x700255ecb8ull, 8)) {
+        uint64_t mgr_ptr = LD64(0x700255ecb8ull);
+        uint64_t mgr = (mgr_ptr && plat_mem_readable(mgr_ptr, 8)) ? LD64(mgr_ptr) : 0;
+        GuestFn resize_fn = rt_dispatch_lookup(0x7001fa2660ull);
+        if (mgr && resize_fn && plat_mem_readable(mgr + 0x20ull, 0x28) && plat_mem_readable(mgr + 0x384cull, 1)) {
+            uint8_t flag28 = LD8(mgr + 0x28ull);
+            uint32_t mode20 = LD32(mgr + 0x20ull);
+            ST8(mgr + 0x384cull, 0u);
+            c->x[0] = mgr;
+            c->x[1] = mode20;
+            c->x[2] = flag28 ? (mgr + 0x2cull) : (mgr + 0x3cull);
+            c->x[3] = 0;
+            c->pc = 0x7001fa2660ull;
+            resize_fn(c);
+            if (flag28) ST8(mgr + 0x28ull, 1u);
+            ST8(mgr + 0x384cull, 1u);
+        }
+    }
+
+    if (plat_mem_readable(0x700255f3b0ull, 8) && plat_mem_readable(0x7002560f40ull, 8)) {
+        uint64_t fn_p = LD64(0x700255f3b0ull);
+        uint64_t win_pp = LD64(0x7002560f40ull);
+        uint64_t crop_fn = (fn_p && plat_mem_readable(fn_p, 8)) ? LD64(fn_p) : 0;
+        uint64_t win_p = (win_pp && plat_mem_readable(win_pp, 8)) ? LD64(win_pp) : 0;
+        uint64_t win = (win_p && plat_mem_readable(win_p + 8ull, 8)) ? LD64(win_p + 8ull) : 0;
+        if (crop_fn && win) {
+            c->x[0] = win;
+            c->x[1] = 0;
+            c->x[2] = 0;
+            c->x[3] = rw;
+            c->x[4] = rh;
+            c->pc = crop_fn;
+            rt_dispatch(c);
+        }
+    }
+
+    memcpy(c->x, saved_x, sizeof saved_x);
+    memcpy(c->v, saved_v, sizeof saved_v);
+    c->pc = saved_pc;
+    c->sp = saved_sp;
+    c->nzcv = saved_nzcv;
+}
+
+static int mtf_on_render_thread(Cpu *c) {
+    if (!plat_mem_readable(0x7002560f18ull, 8)) return 0;
+    uint64_t rthr_p = LD64(0x7002560f18ull);
+    if (!rthr_p || !plat_mem_readable(rthr_p, 8)) return 0;
+    uint64_t rthr = LD64(rthr_p);
+    GuestFn cur_fn = rt_dispatch_lookup(0x70020e3b20ull);
+    if (!cur_fn) return 0;
+    uint64_t saved_x[31];
+    u128 saved_v[32];
+    uint64_t saved_pc = c->pc, saved_sp = c->sp;
+    uint32_t saved_nzcv = c->nzcv;
+    memcpy(saved_x, c->x, sizeof saved_x);
+    memcpy(saved_v, c->v, sizeof saved_v);
+    c->pc = 0x70020e3b20ull;
+    cur_fn(c);
+    uint64_t cur = c->x[0];
+    memcpy(c->x, saved_x, sizeof saved_x);
+    memcpy(c->v, saved_v, sizeof saved_v);
+    c->pc = saved_pc;
+    c->sp = saved_sp;
+    c->nzcv = saved_nzcv;
+    return cur == rthr;
 }
 
 void res_mtf_bump_tex_size(uint32_t *w, uint32_t *h) {
@@ -575,41 +751,96 @@ void res_mtf_bump_tex_size(uint32_t *w, uint32_t *h) {
 }
 
 void __wrap_f_700205e8fc(Cpu *c) {
-    int lines = res_mtf_lines();
+    uint32_t rw = 0, rh = 0, aw = 0, ah = 0;
+    int active = res_mtf_compute_target(&rw, &rh, &aw, &ah);
     uint64_t self = c->x[0];
-    if (lines > 0) mtf_disable_shrink(lines);
+
+    static uint32_t s_last_real_w = 0, s_applied_w = 0, s_applied_h = 0, s_crop_w = 0, s_crop_h = 0;
+    int is_native_tier = (rw == 3840u && rh == 2160u) || (rw == 2560u && rh == 1440u) ||
+                         (rw == 1920u && rh == 1080u) || (rw == 1280u && rh == 720u);
+
+    if (active) {
+        mtf_prep_resolution_flags(rw, rh);
+        // For non-tier preset dimensions (e.g. Balanced 2254x1268, Ultra Quality 2954x1662, 900p 1600x900),
+        // temporarily match self+0x108 to the game's previous raw tier width so __real_f_700205e8fc skips
+        // redundant per-frame RT rebuilds; we invoke f_7001fa2660 once below with exact (rw, rh).
+        if (!is_native_tier && self && s_last_real_w >= 640u && plat_mem_readable(self + 0x108ull, 8)) {
+            ST32(self + 0x108ull, s_last_real_w);
+        }
+    }
+
     if (__real_f_700205e8fc) __real_f_700205e8fc(c);
     else {
         GuestFn orig = rt_dispatch_lookup(0x700205e8fcull);
         if (orig) orig(c);
     }
-    if (lines > 0) mtf_disable_shrink(lines);
-    if (lines <= 0 || !self) {
+
+    if (!active || !self) {
         __atomic_store_n(&g_mtf_base_w, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_mtf_base_h, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_mtf_tgt_w, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_mtf_tgt_h, 0, __ATOMIC_RELAXED);
         return;
     }
-    uint32_t was_w = 0, was_h = 0;
-    if (plat_mem_readable(self + 0x108ull, 12)) {
-        was_w = LD32(self + 0x108ull);
-        was_h = LD32(self + 0x10cull);
+
+    mtf_prep_resolution_flags(rw, rh);
+
+    uint64_t x20 = c->x[0];
+    if (plat_mem_readable(self + 0x4ff8ull, 16) && LD64(self + 0x4ff8ull) != 0) {
+        uint64_t saved = LD64(self + 0x5000ull);
+        if (saved) x20 = saved;
     }
-    uint32_t h = (uint32_t)lines & ~1u;
-    uint32_t w = ((uint32_t)lines * 16u / 9u) & ~1u;
-    if (was_w < 640 || was_h < 360) {
-        was_w = w;
-        was_h = h;
+
+    uint32_t real_w = 0, real_h = 0;
+    if (x20 && plat_mem_readable(x20 + 0x1cull, 4)) {
+        real_w = LD16(x20 + 0x1cull);
+        real_h = LD16(x20 + 0x1eull);
+        if (real_w >= 640u) s_last_real_w = real_w;
     }
-    __atomic_store_n(&g_mtf_base_w, was_w, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_mtf_base_h, was_h, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_mtf_tgt_w, w, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_mtf_tgt_h, h, __ATOMIC_RELAXED);
-    static uint32_t logged_h;
-    if (logged_h != h) {
-        logged_h = h;
-        rt_log("resolution: MTF frame %ux%u (NS2_RESOLUTION %d, self=%ux%u)", w, h, lines, was_w, was_h);
+
+    if (real_w != rw || real_h != rh) {
+        if (x20 && plat_mem_readable(x20 + 0x1cull, 4)) {
+            ST16(x20 + 0x1cull, (uint16_t)rw);
+            ST16(x20 + 0x1eull, (uint16_t)rh);
+        }
+        if (plat_mem_readable(self + 0x108ull, 8)) {
+            ST32(self + 0x108ull, rw);
+            ST32(self + 0x10cull, rh);
+        }
+        int mgr_ready = 0;
+        if (plat_mem_readable(0x700255ecc0ull, 8)) {
+            uint64_t st_p = LD64(0x700255ecc0ull);
+            if (st_p && plat_mem_readable(st_p, 4) && (int32_t)LD32(st_p) >= 2) mgr_ready = 1;
+        }
+        if ((s_applied_w != rw || s_applied_h != rh) && mgr_ready && mtf_on_render_thread(c)) {
+            mtf_invoke_rt_resize_and_crop(c, rw, rh, 1);
+            s_applied_w = rw;
+            s_applied_h = rh;
+            s_crop_w = rw;
+            s_crop_h = rh;
+        } else if (s_crop_w != rw || s_crop_h != rh) {
+            mtf_invoke_rt_resize_and_crop(c, rw, rh, 0);
+            s_crop_w = rw;
+            s_crop_h = rh;
+        }
+    } else {
+        s_applied_w = rw;
+        s_applied_h = rh;
+        s_crop_w = rw;
+        s_crop_h = rh;
+    }
+
+    __atomic_store_n(&g_mtf_base_w, rw, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mtf_base_h, rh, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mtf_tgt_w, rw, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mtf_tgt_h, rh, __ATOMIC_RELAXED);
+    static uint32_t logged_w, logged_h;
+    if (logged_w != rw || logged_h != rh) {
+        logged_w = rw;
+        logged_h = rh;
+        rt_log("resolution: MTF frame %ux%u (alloc %ux%u, game_tier=%ux%u, NS2_RESOLUTION=%s, upscaler=%s/%s, render_scale=%s)",
+               rw, rh, aw, ah, real_w, real_h, cfg_value("NS2_RESOLUTION"), cfg_value("NS2_UPSCALER"),
+               cfg_value("NS2_UPSCALER_PRESET"), cfg_value("NS2_RENDER_SCALE"));
     }
 }
 

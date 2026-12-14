@@ -199,6 +199,9 @@ int vk_exec_depth_is_inverted(VkImage img);
 // src's crop rectangle {x, y, w, h}, adjusted, into an RGBA16F image of that size in GENERAL and returns it (the caller
 // scales that one instead, crop {0, 0, w, h}); VK_NULL_HANDLE = nothing recorded. src is in GENERAL, fmt its format.
 VkImage vk_color_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, const int crop[4]);
+int vk_color_adjusting(void);
+int vk_color_grade_view(VkCommandBuffer cb, VkImageView src_view, VkImageLayout src_layout, VkImageView dst_f16_view,
+                        uint32_t w, uint32_t h);
 void vk_color_release(void);   // before the device goes away
 void vk_present_flip(void);
 // Every submission to ctx->gfx_queue (and xfer_queue when shared) takes this lock; vk_present_image and the swapchain

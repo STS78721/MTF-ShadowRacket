@@ -12,6 +12,7 @@
 #include "host.h"
 #include "vk.h"
 #include "vk_dlss.h"
+#include "vk_engine_mv.h"
 #include "vk_framewarp.h"
 #include "vk_fsr4.h"
 #include "vk_fsr_fg.h"
@@ -702,6 +703,7 @@ static void destroy_all(void) {
     if (g_vk.device) vkDeviceWaitIdle(g_vk.device);
     if (g_vk.device) vk_framewarp_release();
     if (g_vk.device) vk_temporal_shutdown(&g_vk);
+    if (g_vk.device) vk_engine_mv_shutdown(&g_vk);
     if (g_vk.device) vk_fsr_fg_release();
     if (g_vk.device) vk_fsr4_shutdown(&g_vk);
     if (g_vk.device) vk_xess_shutdown(&g_vk);

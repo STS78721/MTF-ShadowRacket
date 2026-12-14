@@ -484,29 +484,37 @@ extern "C" int sl_shim_tag_fg_nvn2(VkCommandBuffer cb, const SlShimFrame *f) {
     c.motionVectorsJittered = sl::Boolean::eFalse;
     if (p_consts(c, *tok, vp) != sl::Result::eOk) return 0;
 
-    sl::Resource depth = to_sl_res(f->depth), mvec = to_sl_res(f->mvec);
+    sl::Resource depth = to_sl_res(f->depth), mvec = to_sl_res(f->mvec), hudless = to_sl_res(f->hudless);
     sl::Extent ein{0, 0, f->in_w, f->in_h};
+    sl::Extent ehl{0, 0, f->hudless.w ? f->hudless.w : f->out_w, f->hudless.h ? f->hudless.h : f->out_h};
     sl::Extent ebb{};
     int have_ebb = (f->bb_rect[2] > 0 && f->bb_rect[3] > 0) ? to_sl_ebb(f->bb_rect, 0, 0, &ebb) : 0;
-    sl::ResourceTag tags[3];
+    sl::ResourceTag tags[4];
     uint32_t nt = 0;
     tags[nt++] = sl::ResourceTag(&depth, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &ein);
     tags[nt++] = sl::ResourceTag(&mvec, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &ein);
+    if (f->hudless.image) {
+        tags[nt++] = sl::ResourceTag(&hudless, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eOnlyValidNow, &ehl);
+    }
     tags[nt++] = sl::ResourceTag(nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle{}, have_ebb ? &ebb : nullptr);
     return p_tag(*tok, vp, tags, nt, reinterpret_cast<sl::CommandBuffer *>(cb)) == sl::Result::eOk ? 1 : 0;
 }
 
 extern "C" int sl_shim_tag_fg(VkCommandBuffer cb, const SlShimFrame *f) {
-    if (!(g_have & SL_SHIM_FG) || !f->fg || !f->hudless.image || !f->ui.image) return 0;
+    if (!(g_have & SL_SHIM_FG) || !f->fg || !f->hudless.image) return 0;
     sl::FrameToken *tok = token(f->frame_index);
     if (!tok) return 0;
     sl::ViewportHandle vp{0};
-    sl::Resource hudless = to_sl_res(f->hudless), ui = to_sl_res(f->ui);
-    sl::Extent eout{0, 0, f->out_w, f->out_h};
-    sl::ResourceTag tags[2] = {
-        sl::ResourceTag(&hudless, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eOnlyValidNow, &eout),
-        sl::ResourceTag(&ui, sl::kBufferTypeUIColorAndAlpha, sl::ResourceLifecycle::eOnlyValidNow, &eout)};
-    sl::Result rr = p_tag(*tok, vp, tags, 2, reinterpret_cast<sl::CommandBuffer *>(cb));
+    sl::Resource hudless = to_sl_res(f->hudless);
+    sl::Resource ui = to_sl_res(f->ui);
+    sl::Extent eout{0, 0, f->hudless.w ? f->hudless.w : f->out_w, f->hudless.h ? f->hudless.h : f->out_h};
+    sl::ResourceTag tags[2];
+    uint32_t nt = 0;
+    tags[nt++] = sl::ResourceTag(&hudless, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eOnlyValidNow, &eout);
+    if (f->ui.image) {
+        tags[nt++] = sl::ResourceTag(&ui, sl::kBufferTypeUIColorAndAlpha, sl::ResourceLifecycle::eOnlyValidNow, &eout);
+    }
+    sl::Result rr = p_tag(*tok, vp, tags, nt, reinterpret_cast<sl::CommandBuffer *>(cb));
     if (rr != sl::Result::eOk) {
         static int fails;
         if (fails++ < 4) rt_log("dlss: slSetTagForFrame(fg) failed (%d)", (int)rr);

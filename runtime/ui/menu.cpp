@@ -672,7 +672,9 @@ static void tab_graphics(float scale) {
         static const char *const asp_names[] = {"16:9 (Fit)", "Auto (Display)", "16:9", "21:9 Ultrawide", "16:10", "Stretch"};
         opt_choice_list("NS2_ASPECT", UI_MENU_ASPECT, asp_vals, asp_names, 6, UI_MENU_ASPECT_DESC);
     }
-    if (game_profile_has(GAME_QUIRK_UE5_CVAR_RES)) {
+    if (game_profile_has(GAME_QUIRK_UE5_CVAR_RES) ||
+        (game_profile()->short_name &&
+         (!strcmp(game_profile()->short_name, "smpj") || !strcmp(game_profile()->short_name, "mtf")))) {
         static const char *const rs_vals[] = {"game", "33", "50", "58", "67", "75", "85", "100", "125", "150"};
         static const char *const rs_names[] = {"Game Default", "33% (Ultra Perf)", "50% (Performance)", "58% (Balanced)",
                                                "67% (Quality)", "75% (Ultra Quality)", "85%", "100% (Native)", "125% (SSAA)", "150% (SSAA)"};

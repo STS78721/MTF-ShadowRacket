@@ -983,18 +983,26 @@ int plat_mem_read(uint64_t addr, void *out, size_t n) {
 }
 
 int plat_mem_readable_span(uint64_t addr, uint64_t n, uint64_t *span_lo, uint64_t *span_hi) {
-    if (!plat_mem_readable(addr, n)) return 0;
-    uint64_t end = addr + (n ? n : 1);
+    uint64_t len = n ? n : 1;
+    if (len > UINT64_MAX - addr) return 0;
+    if (!plat_mem_readable(addr, len)) return 0;
+    uint64_t end = addr + len;
     if (span_lo) *span_lo = addr & ~4095ull;
-    if (span_hi) *span_hi = (end + 4095ull) & ~4095ull;
+    if (span_hi) *span_hi = (end > UINT64_MAX - 4095ull) ? UINT64_MAX : ((end + 4095ull) & ~4095ull);
     return 1;
 }
 
 int plat_mem_readable(uint64_t addr, uint64_t n) {
+    uint64_t len = n ? n : 1;
+    if (len > UINT64_MAX - addr) return 0;
     uint8_t b;
-    uint64_t end = addr + (n ? n : 1);
-    for (uint64_t a = addr; a < end; a = (a | 4095) + 1)
+    uint64_t end = addr + len;
+    for (uint64_t a = addr; a < end;) {
         if (!plat_mem_read(a, &b, 1)) return 0;
+        uint64_t next = (a | 4095ull) + 1;
+        if (next <= a) break;
+        a = next;
+    }
     return 1;
 }
 

@@ -39,6 +39,7 @@ extern "C" {
 #include "host.h"
 #include "temporal_mv_spv.h"
 #include "vk.h"
+#include "vk_engine_mv.h"
 }
 
 namespace {
@@ -186,8 +187,11 @@ struct XefgState {
     // Shared Vulkan <-> D3D12 textures
     SharedTex color[kSlots] = {};
     SharedTex mv[kSlots] = {};
-    SharedTex depth = {};
-    int depth_cleared = 0;
+    SharedTex depth[kSlots] = {};
+    int depth_cleared[kSlots] = {};
+    float mv_scale_x[kSlots] = {1.0f, 1.0f, 1.0f};
+    float mv_scale_y[kSlots] = {1.0f, 1.0f, 1.0f};
+    bool emv_logged = false;
 
     // Vulkan optical-flow MV compute pipeline (temporal_mv.comp) + ping-pong history
     bool mv_pipe_tried = false;
@@ -853,11 +857,14 @@ void destroy_swapchain_locked(XefgState &s, const VkCtx *c) {
     for (uint32_t i = 0; i < kSlots; i++) {
         free_shared_tex(c, s.color[i]);
         free_shared_tex(c, s.mv[i]);
+        free_shared_tex(c, s.depth[i]);
+        s.depth_cleared[i] = 0;
+        s.mv_scale_x[i] = 1.0f;
+        s.mv_scale_y[i] = 1.0f;
         if (s.cmd_list[i]) { s.cmd_list[i]->Release(); s.cmd_list[i] = nullptr; }
         if (s.cmd_alloc[i]) { s.cmd_alloc[i]->Release(); s.cmd_alloc[i] = nullptr; }
         s.slot_d3d_done[i] = 0;
     }
-    free_shared_tex(c, s.depth);
     free_hist_locked(s, c);
 
     if (c && c->device) {
@@ -870,7 +877,7 @@ void destroy_swapchain_locked(XefgState &s, const VkCtx *c) {
     s.vk_to_d3d_seq = 0;
     s.d3d_to_vk_seq = 0;
     s.next_slot = 0;
-    s.depth_cleared = 0;
+    s.emv_logged = false;
     s.width = s.height = 0;
     s.hwnd = nullptr;
 }
@@ -1260,29 +1267,27 @@ int vk_xefg_ensure(const VkCtx *c, void *hwnd_ptr, uint32_t w, uint32_t h, int m
                 s, c, w, h, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                 VK_FORMAT_R16G16_SFLOAT,
                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                s.mv[i])) {
+                s.mv[i]) ||
+            !create_shared_tex_locked(
+                s, c, w, h, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                VK_FORMAT_R32_SFLOAT,
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+                s.depth[i])) {
             destroy_swapchain_locked(s, c);
             s.xefg_perm_fail.store(1, std::memory_order_release);
             return 0;
         }
+        s.depth_cleared[i] = 0;
+        s.mv_scale_x[i] = 1.0f;
+        s.mv_scale_y[i] = 1.0f;
         s.slot_d3d_done[i] = 0;
-    }
-
-    if (!create_shared_tex_locked(
-            s, c, w, h, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            VK_FORMAT_R32_SFLOAT,
-            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
-            s.depth)) {
-        destroy_swapchain_locked(s, c);
-        s.xefg_perm_fail.store(1, std::memory_order_release);
-        return 0;
     }
 
     s.hwnd = hwnd;
     s.width = w;
     s.height = h;
     s.cur_interp = want_interp;
-    s.depth_cleared = 0;
+    s.emv_logged = false;
     s.active_mult.store((int)(want_interp + 1), std::memory_order_release);
     s.active.store(1, std::memory_order_release);
 
@@ -1332,14 +1337,10 @@ int vk_xefg_begin_frame(const VkCtx *c, uint32_t *out_slot, VkImage *out_img, Vk
 
 void vk_xefg_record_mv(VkCommandBuffer cb, const VkCtx *c, VkImage dst, VkImageLayout dst_layout,
                        VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_write,
-                       uint32_t slot, uint32_t w, uint32_t h, int *out_reset) {
+                       uint32_t slot, uint32_t w, uint32_t h, uint64_t frame, int *out_reset) {
     XefgState &s = S();
     std::lock_guard<std::mutex> lk(s.mu);
-    if (!s.active.load(std::memory_order_acquire) || !s.mv_pipe_ok || slot >= kSlots) {
-        if (out_reset) *out_reset = 1;
-        return;
-    }
-    if (w != s.width || h != s.height) {
+    if (!s.active.load(std::memory_order_acquire) || slot >= kSlots || w != s.width || h != s.height) {
         if (out_reset) *out_reset = 1;
         return;
     }
@@ -1349,26 +1350,7 @@ void vk_xefg_record_mv(VkCommandBuffer cb, const VkCtx *c, VkImage dst, VkImageL
     const VkPipelineStageFlags2 CS = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     const VkAccessFlags2 RW = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
 
-    // 1. Clear shared depth proxy once to 0.5f and release to external D3D12 consumer.
-    if (!s.depth_cleared && s.depth.vk_img) {
-        vk_img_barrier(cb, s.depth.vk_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                       ALL, 0, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        VkClearColorValue cv{};
-        cv.float32[0] = 0.5f;
-        VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(cb, s.depth.vk_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &sr);
-        vk_img_barrier(cb, s.depth.vk_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                       XF, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
-                       c->gfx_family, VK_QUEUE_FAMILY_EXTERNAL);
-        s.depth_cleared = 1;
-        s.depth.released = 1;
-    }
-
-    // 2. Copy current clean game picture dst (BGRA8) into ping-pong hist[cur] (RGBA8) for optical flow.
-    int cur = (int)(s.hist_count & 1u);
-    int prev = cur ^ 1;
-    int reset = (s.hist_count == 0) ? 1 : 0;
-
+    // Preserve caller contract: always leave dst in VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL.
     if (dst_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
         vk_img_barrier(cb, dst, dst_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        dst_stage, dst_write, XF, VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -1376,6 +1358,93 @@ void vk_xefg_record_mv(VkCommandBuffer cb, const VkCtx *c, VkImage dst, VkImageL
         vk_img_barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        dst_stage, dst_write, XF, VK_ACCESS_2_TRANSFER_READ_BIT);
     }
+
+    // Tier 1 Native Engine Motion Vectors + Real Reverse-Z Depth (vk_engine_mv.c).
+    VkEngineMvFrame emv{};
+    if (frame > 0 && vk_engine_mv_prepare(cb, frame, 0, &emv) && emv.w >= 32 && emv.h >= 32) {
+        // 1. Copy/scale real Reverse-Z depth_r32 -> shared D3D12 depth[slot] (R32_SFLOAT).
+        vk_img_barrier(cb, emv.depth_r32, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       ALL, RW, XF, VK_ACCESS_2_TRANSFER_READ_BIT);
+        vk_img_barrier(cb, s.depth[slot].vk_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       ALL, 0, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       s.depth[slot].released ? VK_QUEUE_FAMILY_EXTERNAL : VK_QUEUE_FAMILY_IGNORED,
+                       s.depth[slot].released ? c->gfx_family : VK_QUEUE_FAMILY_IGNORED);
+        VkImageBlit dbl{};
+        dbl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        dbl.srcOffsets[1] = {(int32_t)emv.w, (int32_t)emv.h, 1};
+        dbl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        dbl.dstOffsets[1] = {(int32_t)w, (int32_t)h, 1};
+        vkCmdBlitImage(cb, emv.depth_r32, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       s.depth[slot].vk_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &dbl, VK_FILTER_NEAREST);
+        vk_img_barrier(cb, emv.depth_r32, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       XF, VK_ACCESS_2_TRANSFER_READ_BIT, ALL, RW);
+        vk_img_barrier(cb, s.depth[slot].vk_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                       XF, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
+                       c->gfx_family, VK_QUEUE_FAMILY_EXTERNAL);
+        s.depth[slot].released = 1;
+        s.depth_cleared[slot] = 0;
+
+        // 2. Copy/scale real pixel-space MVs -> shared D3D12 mv[slot] (R16G16_SFLOAT).
+        vk_img_barrier(cb, emv.mv, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       ALL, RW, XF, VK_ACCESS_2_TRANSFER_READ_BIT);
+        vk_img_barrier(cb, s.mv[slot].vk_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       ALL, 0, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       s.mv[slot].released ? VK_QUEUE_FAMILY_EXTERNAL : VK_QUEUE_FAMILY_IGNORED,
+                       s.mv[slot].released ? c->gfx_family : VK_QUEUE_FAMILY_IGNORED);
+        VkImageBlit mbl{};
+        mbl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        mbl.srcOffsets[1] = {(int32_t)emv.w, (int32_t)emv.h, 1};
+        mbl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        mbl.dstOffsets[1] = {(int32_t)w, (int32_t)h, 1};
+        VkFilter mf = (emv.w == w && emv.h == h) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+        vkCmdBlitImage(cb, emv.mv, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       s.mv[slot].vk_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &mbl, mf);
+        vk_img_barrier(cb, emv.mv, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                       XF, VK_ACCESS_2_TRANSFER_READ_BIT, ALL, RW);
+        vk_img_barrier(cb, s.mv[slot].vk_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                       XF, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
+                       c->gfx_family, VK_QUEUE_FAMILY_EXTERNAL);
+        s.mv[slot].released = 1;
+
+        s.mv_scale_x[slot] = (float)w / (float)emv.w;
+        s.mv_scale_y[slot] = (float)h / (float)emv.h;
+        if (!s.emv_logged) {
+            s.emv_logged = true;
+            rt_log("xefg: Tier 1 Native Engine MVs + Real Depth active (%ux%u -> %ux%u, mvs=(%.2f,%.2f))",
+                   emv.w, emv.h, w, h, s.mv_scale_x[slot], s.mv_scale_y[slot]);
+        }
+        if (out_reset) *out_reset = emv.reset;
+        return;
+    }
+
+    if (!s.mv_pipe_ok) {
+        if (out_reset) *out_reset = 1;
+        return;
+    }
+
+    // Fallback (2D menus / VP9 cutscenes): clear depth proxy to 0.5f and compute optical-flow MVs.
+    if (!s.depth_cleared[slot] && s.depth[slot].vk_img) {
+        vk_img_barrier(cb, s.depth[slot].vk_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       ALL, 0, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       s.depth[slot].released ? VK_QUEUE_FAMILY_EXTERNAL : VK_QUEUE_FAMILY_IGNORED,
+                       s.depth[slot].released ? c->gfx_family : VK_QUEUE_FAMILY_IGNORED);
+        VkClearColorValue cv{};
+        cv.float32[0] = 0.5f;
+        VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cb, s.depth[slot].vk_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &sr);
+        vk_img_barrier(cb, s.depth[slot].vk_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                       XF, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
+                       c->gfx_family, VK_QUEUE_FAMILY_EXTERNAL);
+        s.depth_cleared[slot] = 1;
+        s.depth[slot].released = 1;
+    }
+    s.mv_scale_x[slot] = 1.0f;
+    s.mv_scale_y[slot] = 1.0f;
+
+    // 2. Copy current clean game picture dst (BGRA8) into ping-pong hist[cur] (RGBA8) for optical flow.
+    int cur = (int)(s.hist_count & 1u);
+    int prev = cur ^ 1;
+    int reset = (s.hist_count == 0) ? 1 : 0;
 
     vk_img_barrier(cb, s.hist[cur], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                    ALL, RW, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -1511,7 +1580,7 @@ int vk_xefg_present(const VkCtx *c, uint32_t slot, uint64_t vk_sig_val, uint32_t
     rd_depth.validity = XEFG_SWAPCHAIN_RV_UNTIL_NEXT_PRESENT;
     rd_depth.resourceBase = {0, 0};
     rd_depth.resourceSize = {s.width, s.height};
-    rd_depth.pResource = s.depth.d3d;
+    rd_depth.pResource = s.depth[slot].d3d;
     rd_depth.incomingState = D3D12_RESOURCE_STATE_COMMON;
 
     xefg_swapchain_d3d12_resource_data_t rd_mv{};
@@ -1530,8 +1599,8 @@ int vk_xefg_present(const VkCtx *c, uint32_t slot, uint64_t vk_sig_val, uint32_t
     fc.projectionMatrix[0] = fc.projectionMatrix[5] = fc.projectionMatrix[10] = fc.projectionMatrix[15] = 1.0f;
     fc.jitterOffsetX = 0.0f;
     fc.jitterOffsetY = 0.0f;
-    fc.motionVectorScaleX = 1.0f;
-    fc.motionVectorScaleY = 1.0f;
+    fc.motionVectorScaleX = s.mv_scale_x[slot] > 0.0f ? s.mv_scale_x[slot] : 1.0f;
+    fc.motionVectorScaleY = s.mv_scale_y[slot] > 0.0f ? s.mv_scale_y[slot] : 1.0f;
     fc.resetHistory = reset ? 1u : 0u;
     fc.frameRenderTime = (dt_ms >= 0.5f && dt_ms <= 250.0f) ? dt_ms : 16.67f;
     xefg_swapchain_result_t tr_c = s.fn_fg_tag_const(s.xefg_ctx, pid, &fc);
@@ -1663,9 +1732,9 @@ int vk_xefg_begin_frame(const VkCtx *c, uint32_t *out_slot, VkImage *out_img, Vk
 }
 void vk_xefg_record_mv(VkCommandBuffer cb, const VkCtx *c, VkImage dst, VkImageLayout dst_layout,
                        VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_write,
-                       uint32_t slot, uint32_t w, uint32_t h, int *out_reset) {
+                       uint32_t slot, uint32_t w, uint32_t h, uint64_t frame, int *out_reset) {
     (void)cb; (void)c; (void)dst; (void)dst_layout; (void)dst_stage; (void)dst_write;
-    (void)slot; (void)w; (void)h; (void)out_reset;
+    (void)slot; (void)w; (void)h; (void)frame; (void)out_reset;
 }
 void vk_xefg_record_release(VkCommandBuffer cb, const VkCtx *c, VkImage dst, VkImageLayout dst_layout,
                             VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_write, uint32_t slot) {

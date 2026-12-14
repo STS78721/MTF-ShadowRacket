@@ -222,3 +222,5 @@ void vk_exec_mark_depth_cleared(const VkTexImage *img, uint32_t base_layer, uint
 // Tracks the last depth-clear polarity per VkImage so DLSS/FSR/XeSS auto-detect reverse-Z (clear < 0.5) vs standard-Z.
 void vk_exec_note_depth_clear(VkImage img, float depth);
 int vk_exec_depth_is_inverted(VkImage img);
+// Invalidates vk_exec_draw's cached compute pipeline (B.pipe[1]) after an external compute dispatch on ex->cb.
+void vk_exec_draw_invalidate_compute(void);

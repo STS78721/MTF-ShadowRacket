@@ -1,0 +1,302 @@
+#version 450
+// SteelTemple Tier 1 Hybrid Engine Motion Vector Generator (engine_mv.comp).
+// Combines:
+//   1. Exact deterministic per-pixel 3D camera reprojection (PrevViewProj * InvViewProj) from real engine depth
+//      (exact sub-pixel MVs on all static geometry: courts, lines, tennis nets, fences, stadium, crowd, sky).
+//   2. Depth-based disocclusion detection: background pixels uncovered by a moving character/racket/petal lock
+//      directly to exact camera MVs (eliminating trailing optical-flow smear halos behind moving players!).
+//   3. Camera-compensated, depth-gated full-RGB hierarchical search ONLY on dynamic foreground pixels (moving
+//      players, rackets, tennis ball, Petey Piranha petals) on clean pre-HUD HUDLessColor (zero UI/HUD bleed!).
+// Output: pixel-space RG16F motion vectors (prev_px - cur_px) matching DLSS / DLSS-G / FSR 4 / FSR-FG / XeSS.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uPrevColor;
+layout(set = 0, binding = 1) uniform sampler2D uCurColor;
+layout(set = 0, binding = 2) uniform sampler2D uPrevDepth;   // Reverse-Z R32F (1=near, 0=far)
+layout(set = 0, binding = 3) uniform sampler2D uCurDepth;    // Reverse-Z R32F (1=near, 0=far)
+layout(set = 0, binding = 4, rg16f) writeonly uniform image2D uMv;
+layout(std140, set = 0, binding = 5) uniform EngineMvUbo {
+    vec4 c2p_row0;
+    vec4 c2p_row1;
+    vec4 c2p_row2;
+    vec4 c2p_row3;
+    uint width;
+    uint height;
+    uint mode;         // 0 = standard, 1 = hard reset (all zero), 2 = DLSS-G hybrid (65504 invalid on unresolvable)
+    uint vp_flip;      // 1 = Vulkan Y-flip (ndc_y = 1 - 2*v), 0 = no flip (ndc_y = 2*v - 1)
+    float proj_a;      // linZ(d_rev) = proj_b / max(d_rev - proj_a, 1e-6)
+    float proj_b;
+    float flow_scale;  // float(height) / 1080.0
+    float pad0;
+} ubo;
+
+shared uint s_tile_dyn[4][4];
+shared vec2 s_tile_delta[4][4];
+shared float s_tile_z[4][4];
+shared uint s_any_dyn;
+
+const float MV_INVALID = 65504.0;
+
+float lin_z(float d_rev) {
+    return ubo.proj_b / max(d_rev - ubo.proj_a, 1e-6);
+}
+
+vec3 rgb_at(sampler2D tex, vec2 uv) {
+    return textureLod(tex, uv, 0.0).rgb;
+}
+
+float depth_at(sampler2D tex, vec2 uv) {
+    return textureLod(tex, uv, 0.0).r;
+}
+
+float max_rgb_diff(vec3 a, vec3 b) {
+    vec3 d = abs(a - b);
+    return max(max(d.r, d.g), d.b);
+}
+
+void reproject_cam(vec2 uv, float d_rev, out vec2 mv_cam, out vec2 prev_uv, out float exp_prev_d, out bool in_bounds) {
+    float ndc_x = uv.x * 2.0 - 1.0;
+    float ndc_y = (ubo.vp_flip != 0u) ? (1.0 - uv.y * 2.0) : (uv.y * 2.0 - 1.0);
+    vec4 cur_clip = vec4(ndc_x, ndc_y, d_rev, 1.0);
+    vec4 prev_clip = vec4(
+        dot(ubo.c2p_row0, cur_clip),
+        dot(ubo.c2p_row1, cur_clip),
+        dot(ubo.c2p_row2, cur_clip),
+        dot(ubo.c2p_row3, cur_clip)
+    );
+    if (prev_clip.w > 1e-5) {
+        vec3 p_ndc = prev_clip.xyz / prev_clip.w;
+        prev_uv = vec2(
+            p_ndc.x * 0.5 + 0.5,
+            (ubo.vp_flip != 0u) ? (0.5 - p_ndc.y * 0.5) : (p_ndc.y * 0.5 + 0.5)
+        );
+        exp_prev_d = clamp(p_ndc.z, 0.0, 1.0);
+        mv_cam = (prev_uv - uv) * vec2(float(ubo.width), float(ubo.height));
+        in_bounds = all(greaterThanEqual(prev_uv, vec2(0.0))) && all(lessThanEqual(prev_uv, vec2(1.0)));
+    } else {
+        prev_uv = uv;
+        exp_prev_d = d_rev;
+        mv_cam = vec2(0.0);
+        in_bounds = false;
+    }
+}
+
+// Depth-gated perceptual RGB patch cost around candidate UV = cur_uv + mv_px * inv_sz.
+float dyn_patch_cost(vec2 uv, vec2 mv_px, float z_exp, vec2 inv_sz) {
+    vec2 p_uv = uv + mv_px * inv_sz;
+    if (p_uv.x < 0.0 || p_uv.x > 1.0 || p_uv.y < 0.0 || p_uv.y > 1.0) {
+        return 10.0;
+    }
+    vec2 s = 2.5 * ubo.flow_scale * inv_sz;
+    vec3 c0 = rgb_at(uCurColor, uv);
+    vec3 p0 = rgb_at(uPrevColor, p_uv);
+    float z_p0 = lin_z(depth_at(uPrevDepth, p_uv));
+    float z_rel = abs(z_p0 - z_exp) / max(z_exp, 0.5);
+
+    // Full RGB difference (strong chroma separation for Mario red/blue, yellow ball, petals on green grass).
+    float sad = dot(abs(c0 - p0), vec3(0.35, 0.45, 0.20)) * 2.0;
+    sad += dot(abs(rgb_at(uCurColor, uv + vec2( s.x,  0.0)) - rgb_at(uPrevColor, clamp(p_uv + vec2( s.x,  0.0), 0.0, 1.0))), vec3(0.35, 0.45, 0.20));
+    sad += dot(abs(rgb_at(uCurColor, uv + vec2(-s.x,  0.0)) - rgb_at(uPrevColor, clamp(p_uv + vec2(-s.x,  0.0), 0.0, 1.0))), vec3(0.35, 0.45, 0.20));
+    sad += dot(abs(rgb_at(uCurColor, uv + vec2( 0.0,  s.y)) - rgb_at(uPrevColor, clamp(p_uv + vec2( 0.0,  s.y), 0.0, 1.0))), vec3(0.35, 0.45, 0.20));
+    sad += dot(abs(rgb_at(uCurColor, uv + vec2( 0.0, -s.y)) - rgb_at(uPrevColor, clamp(p_uv + vec2( 0.0, -s.y), 0.0, 1.0))), vec3(0.35, 0.45, 0.20));
+    sad *= (1.0 / 6.0);
+
+    // Depth-consistency term keeps foreground objects strictly on their own depth layer (never matching distant court).
+    float z_pen = 1.6 * min(z_rel, 1.0);
+    return sad + z_pen;
+}
+
+void main() {
+    uvec2 pos = gl_GlobalInvocationID.xy;
+    uvec2 lid = gl_LocalInvocationID.xy;
+    bool in_bounds = (pos.x < ubo.width && pos.y < ubo.height);
+
+    if (ubo.mode == 1u) {
+        if (in_bounds) imageStore(uMv, ivec2(pos), vec4(0.0));
+        return;
+    }
+
+    if (lid.x < 4u && lid.y < 4u) {
+        s_tile_dyn[lid.y][lid.x] = 0u;
+        s_tile_delta[lid.y][lid.x] = vec2(0.0);
+        s_tile_z[lid.y][lid.x] = 1e6;
+    }
+    if (lid.x == 0u && lid.y == 0u) s_any_dyn = 0u;
+    barrier();
+
+    vec2 inv_sz = 1.0 / vec2(float(ubo.width), float(ubo.height));
+    vec2 uv = (vec2(pos) + 0.5) * inv_sz;
+
+    vec2 mv_cam = vec2(0.0);
+    vec2 prev_uv_cam = uv;
+    float exp_prev_d = 0.0;
+    bool prev_in = false;
+    float d_cur = 0.0;
+    float z_cur = 1e5;
+    float z_exp = 1e5;
+    uint cls = 0u;   // 0 = static/sky/disoccluded-bg (exact mv_cam), 1 = dynamic foreground object
+
+    if (in_bounds) {
+        d_cur = depth_at(uCurDepth, uv);
+        reproject_cam(uv, d_cur, mv_cam, prev_uv_cam, exp_prev_d, prev_in);
+        z_cur = lin_z(d_cur);
+        z_exp = lin_z(exp_prev_d);
+
+        // Sky / far background (> 250m) always uses exact camera reprojection.
+        if (d_cur > 1e-4 && z_cur < 250.0 && prev_in) {
+            float d_prev_cam = depth_at(uPrevDepth, prev_uv_cam);
+            float z_prev_cam = lin_z(d_prev_cam);
+            float z_tol = 0.045 * z_exp + 0.08;
+            vec3 c_cur = rgb_at(uCurColor, uv);
+            vec3 c_prev = rgb_at(uPrevColor, prev_uv_cam);
+            float cdiff = max_rgb_diff(c_cur, c_prev);
+
+            // Disoccluded background: previous frame had a CLOSER foreground object here (z_prev_cam < z_exp - z_tol).
+            // The newly uncovered surface is static world geometry -> exact mv_cam (zero halo!).
+            bool disoccluded_bg = (z_prev_cam < z_exp - z_tol);
+
+            // Dynamic foreground: either a closer object moved into this pixel (z_prev_cam > z_exp + z_tol),
+            // or an animated foreground object (character limb/racket/ball) changed color at similar depth.
+            bool fg_moved_in = (z_prev_cam > z_exp + z_tol);
+            bool fg_internal_motion = (!disoccluded_bg && z_cur < 60.0 && cdiff > 0.085);
+
+            if (fg_moved_in || fg_internal_motion) {
+                cls = 1u;
+                atomicOr(s_tile_dyn[lid.y >> 2][lid.x >> 2], 1u);
+                atomicOr(s_any_dyn, 1u);
+            }
+        }
+    }
+    barrier();
+
+    // Fast path: 90%+ of 16x16 tiles are 100% static world geometry -> write exact camera MVs and exit!
+    if (s_any_dyn == 0u) {
+        if (in_bounds) imageStore(uMv, ivec2(pos), vec4(mv_cam, 0.0, 0.0));
+        return;
+    }
+
+    // Dynamic 4x4 tile search (camera-compensated: searches delta around mv_cam with 3D depth gating).
+    if ((lid.x & 3u) == 0u && (lid.y & 3u) == 0u) {
+        uint tx = lid.x >> 2;
+        uint ty = lid.y >> 2;
+        if (s_tile_dyn[ty][tx] != 0u && in_bounds) {
+            // Pick the closest (foreground) pixel inside this 4x4 tile as the search anchor.
+            vec2 best_tuv = clamp((vec2(pos) + 2.0) * inv_sz, vec2(0.0), vec2(1.0));
+            float best_td = depth_at(uCurDepth, best_tuv);
+            for (int sy = 0; sy < 4; sy += 2) {
+                for (int sx = 0; sx < 4; sx += 2) {
+                    vec2 suv = clamp((vec2(pos) + vec2(float(sx), float(sy)) + 0.5) * inv_sz, vec2(0.0), vec2(1.0));
+                    float sd = depth_at(uCurDepth, suv);
+                    if (sd > best_td) {   // Reverse-Z: larger = closer foreground!
+                        best_td = sd;
+                        best_tuv = suv;
+                    }
+                }
+            }
+            vec2 t_mv_cam, t_puv;
+            float t_exp_d;
+            bool t_in;
+            reproject_cam(best_tuv, best_td, t_mv_cam, t_puv, t_exp_d, t_in);
+            float t_z_exp = lin_z(t_exp_d);
+            s_tile_z[ty][tx] = t_z_exp;
+
+            vec2 best_delta = vec2(0.0);
+            float zero_cost = dyn_patch_cost(best_tuv, t_mv_cam, t_z_exp, inv_sz);
+            float best_cost = zero_cost;
+
+            // Coarse 3x3 ring at ±28 px (1080p) / ±56 px (4K) relative to exact camera MV.
+            float st0 = 28.0 * ubo.flow_scale;
+            if (st0 >= 1.0) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        if (dx == 0 && dy == 0) continue;
+                        vec2 cand_d = vec2(float(dx), float(dy)) * st0;
+                        float cost = dyn_patch_cost(best_tuv, t_mv_cam + cand_d, t_z_exp, inv_sz) + 0.0005 * length(cand_d);
+                        if (cost < best_cost) {
+                            best_cost = cost;
+                            best_delta = cand_d;
+                        }
+                    }
+                }
+            }
+            // Also probe ±14 px ring from zero in case object moved at medium speed without hitting ±28.
+            float st_mid = 14.0 * ubo.flow_scale;
+            if (st_mid >= 1.0) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        if (dx == 0 && dy == 0) continue;
+                        vec2 cand_d = vec2(float(dx), float(dy)) * st_mid;
+                        float cost = dyn_patch_cost(best_tuv, t_mv_cam + cand_d, t_z_exp, inv_sz) + 0.0005 * length(cand_d);
+                        if (cost < best_cost) {
+                            best_cost = cost;
+                            best_delta = cand_d;
+                        }
+                    }
+                }
+            }
+            // Fine 4-direction hierarchy around best_delta.
+            const vec2 dirs[4] = vec2[4](vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0));
+            float steps[4] = float[4](10.0 * ubo.flow_scale, 5.0 * ubo.flow_scale, 2.0 * ubo.flow_scale, 1.0 * ubo.flow_scale);
+            for (int lvl = 0; lvl < 4; lvl++) {
+                float st = steps[lvl];
+                if (st < 0.5) continue;
+                vec2 base = best_delta;
+                for (int k = 0; k < 4; k++) {
+                    vec2 cand_d = base + dirs[k] * st;
+                    float cost = dyn_patch_cost(best_tuv, t_mv_cam + cand_d, t_z_exp, inv_sz) + 0.0005 * length(cand_d);
+                    if (cost < best_cost) {
+                        best_cost = cost;
+                        best_delta = cand_d;
+                    }
+                }
+            }
+            // Require clear improvement over pure camera MV before accepting residual object delta.
+            if (best_cost >= zero_cost * 0.88 - 0.005) {
+                best_delta = vec2(0.0);
+            }
+            s_tile_delta[ty][tx] = best_delta;
+        }
+    }
+    barrier();
+
+    if (!in_bounds) return;
+
+    // Static / disoccluded-background pixels NEVER take dynamic neighbor MVs -> razor-sharp silhouettes!
+    if (cls == 0u) {
+        imageStore(uMv, ivec2(pos), vec4(mv_cam, 0.0, 0.0));
+        return;
+    }
+
+    // Dynamic foreground pixel: depth-aware neighbor candidate selection + ±1 px sub-pixel polish.
+    int tx = int(lid.x >> 2);
+    int ty = int(lid.y >> 2);
+    vec2 best_delta = s_tile_delta[ty][tx];
+    float best_cost = dyn_patch_cost(uv, mv_cam + best_delta, z_exp, inv_sz);
+
+    // Check immediate 4-connected dynamic tiles at similar depth to smooth tile boundaries cleanly.
+    const ivec2 noff[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+    for (int k = 0; k < 4; k++) {
+        int nx = clamp(tx + noff[k].x, 0, 3);
+        int ny = clamp(ty + noff[k].y, 0, 3);
+        if (s_tile_dyn[ny][nx] == 0u) continue;
+        if (abs(s_tile_z[ny][nx] - z_exp) > 0.20 * z_exp + 0.25) continue;
+        vec2 cand_d = s_tile_delta[ny][nx];
+        float c = dyn_patch_cost(uv, mv_cam + cand_d, z_exp, inv_sz);
+        if (c < best_cost) {
+            best_cost = c;
+            best_delta = cand_d;
+        }
+    }
+
+    // Check pure camera MV vs best_delta on this exact pixel.
+    float cam_cost = dyn_patch_cost(uv, mv_cam, z_exp, inv_sz);
+    vec2 final_mv = (best_cost < cam_cost * 0.92 - 0.003) ? (mv_cam + best_delta) : mv_cam;
+
+    // In DLSS-G hybrid mode, hand off completely unresolvable dynamic explosions/rotations to Secondary AI OFA.
+    if (ubo.mode == 2u && min(best_cost, cam_cost) > 0.45) {
+        imageStore(uMv, ivec2(pos), vec4(MV_INVALID, MV_INVALID, 0.0, 0.0));
+        return;
+    }
+
+    imageStore(uMv, ivec2(pos), vec4(final_mv, 0.0, 0.0));
+}

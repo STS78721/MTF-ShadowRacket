@@ -1,0 +1,30 @@
+#version 450
+// SteelTemple Pre-HUD Super Resolution + Crisp Game HUD Compositor (hud_composite.comp).
+// Composites game 2D HUD / world-space prompts ("Toss", Talking Flower, scoreboards, fades) cleanly over
+// the upscaled HUDLessColor output from DLSS / FSR 4 / XeSS without corrupting upscaled 3D geometry.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrColor;      // Upscaled HUDLessColor (out_w x out_h)
+layout(set = 0, binding = 1) uniform sampler2D uGameFinal;    // Game final frame with HUD (in_w x in_h)
+layout(set = 0, binding = 2) uniform sampler2D uGameHudless;  // Game pre-HUD 3D scene (in_w x in_h)
+layout(set = 0, binding = 3, rgba8) writeonly uniform image2D uOut;
+
+layout(push_constant) uniform PC {
+    uint out_w;
+    uint out_h;
+    uint pad0;
+    uint pad1;
+} pc;
+
+void main() {
+    uvec2 pos = gl_GlobalInvocationID.xy;
+    if (pos.x >= pc.out_w || pos.y >= pc.out_h) return;
+    vec2 uv = (vec2(pos) + 0.5) / vec2(float(pc.out_w), float(pc.out_h));
+    vec3 sr  = textureLod(uSrColor, uv, 0.0).rgb;
+    vec3 fin = textureLod(uGameFinal, uv, 0.0).rgb;
+    vec3 hl  = textureLod(uGameHudless, uv, 0.0).rgb;
+    vec3 d = abs(fin - hl);
+    float diff = max(max(d.r, d.g), d.b);
+    float a = smoothstep(0.015, 0.065, diff);
+    imageStore(uOut, ivec2(pos), vec4(mix(sr, fin, a), 1.0));
+}

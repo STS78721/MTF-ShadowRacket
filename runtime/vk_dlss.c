@@ -17,6 +17,7 @@
 #include "ui/menu.h"
 #include "vk.h"
 #include "vk_dlss.h"
+#include "vk_engine_mv.h"
 #include "vk_exec.h"
 
 double frame_step_limit_hz(void);
@@ -640,10 +641,42 @@ static int dlss_mode_for_ratio(uint32_t in_w, uint32_t in_h, uint32_t out_w, uin
     return 4;                  // Ultra Performance (~3.0x)
 }
 
+static void transpose4(const float in[16], float out[16]) {
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++)
+            out[c * 4 + r] = in[r * 4 + c];
+}
+
+static void fill_engine_cam(SlShimFrame *f, const VkEngineMvFrame *eng, uint32_t out_w, uint32_t out_h) {
+    set_identity4(f->identity);
+    if (eng) {
+        // Streamline sl::Constants matrices use row-vector multiplication (v * M), which is the transpose of
+        // our column-vector row-major matrices (M * v).
+        transpose4(eng->view_to_clip, f->view_to_clip);
+        transpose4(eng->clip_to_view, f->clip_to_view);
+        transpose4(eng->clip_to_prev_clip, f->clip_to_prev_clip);
+        transpose4(eng->prev_clip_to_clip, f->prev_clip_to_clip);
+        f->cam_pos[0] = eng->cam_pos[0]; f->cam_pos[1] = eng->cam_pos[1]; f->cam_pos[2] = eng->cam_pos[2];
+        f->cam_right[0] = eng->cam_right[0]; f->cam_right[1] = eng->cam_right[1]; f->cam_right[2] = eng->cam_right[2];
+        f->cam_up[0] = eng->cam_up[0]; f->cam_up[1] = eng->cam_up[1]; f->cam_up[2] = eng->cam_up[2];
+        f->cam_fwd[0] = eng->cam_fwd[0]; f->cam_fwd[1] = eng->cam_fwd[1]; f->cam_fwd[2] = eng->cam_fwd[2];
+        f->near_plane = eng->near_plane;
+        f->far_plane = eng->far_plane;
+        f->fov = eng->fov;
+        f->aspect = eng->aspect > 0.1f ? eng->aspect : ((float)out_w / (float)out_h);
+    } else {
+        set_identity4(f->view_to_clip); set_identity4(f->clip_to_view);
+        set_identity4(f->clip_to_prev_clip); set_identity4(f->prev_clip_to_clip);
+        f->cam_up[1] = 1.0f; f->cam_right[0] = 1.0f; f->cam_fwd[2] = 1.0f;
+        f->near_plane = 0.1f; f->far_plane = 10000.0f;
+        f->fov = 1.0471975f; f->aspect = (float)out_w / (float)out_h;
+    }
+}
+
 int vk_dlss_eval_present(VkCommandBuffer cb, VkImage in_img, VkImageView in_v, VkFormat in_fmt, uint32_t in_w,
                          uint32_t in_h, VkImage out_img, VkImageView out_v, VkFormat out_fmt, uint32_t out_w,
                          uint32_t out_h, VkImage dep_img, VkImageView dep_v, VkImage mv_img, VkImageView mv_v,
-                         int reset, int tag_fg, uint32_t frame_id) {
+                         int reset, int tag_fg, uint32_t frame_id, const VkEngineMvFrame *eng, int tag_out_as_hudless) {
     if (!D.ok || !cb || !in_img || !in_v || !out_img || !out_v || !dep_img || !dep_v || !mv_img || !mv_v) return 0;
     if (in_w < 32 || in_h < 32 || out_w < 32 || out_h < 32) return 0;
     uint32_t fidx = frame_id ? frame_id : (uint32_t)vk_reflex_current_present_id();
@@ -670,18 +703,16 @@ int vk_dlss_eval_present(VkCommandBuffer cb, VkImage in_img, VkImageView in_v, V
     f.hdr = (in_fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || in_fmt == VK_FORMAT_R16G16B16A16_SFLOAT) ? 1 : 0;
     f.depth_inverted = 1;
     f.mv_dilated = 0;
-    f.mv_scale[0] = 1.0f / (float)in_w;
-    f.mv_scale[1] = 1.0f / (float)in_h;
+    f.mv_scale[0] = 1.0f / (float)(eng ? eng->w : in_w);
+    f.mv_scale[1] = 1.0f / (float)(eng ? eng->h : in_h);
     f.mv_invalid = (tag_fg && vk_dlssg_frames() > 0 && !menu_is_open()) ? 65504.0f : 0.0f;
     f.pre_exposure = 1.0f;
-    set_identity4(f.view_to_clip); set_identity4(f.clip_to_view);
-    set_identity4(f.clip_to_prev_clip); set_identity4(f.prev_clip_to_clip); set_identity4(f.identity);
-    f.cam_up[1] = 1.0f; f.cam_right[0] = 1.0f; f.cam_fwd[2] = 1.0f;
-    f.near_plane = 0.1f; f.far_plane = 10000.0f;
-    f.fov = 1.0471975f; f.aspect = (float)out_w / (float)out_h;
+    fill_engine_cam(&f, eng, out_w, out_h);
     uint32_t iu = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
-    uint32_t ou = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    uint32_t du = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    uint32_t ou = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    uint32_t du = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     uint32_t mu = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     f.color_in = (SlShimImage){in_img, in_v, in_fmt, in_w, in_h, iu};
     f.color_out = (SlShimImage){out_img, out_v, out_fmt, out_w, out_h, ou};
@@ -691,6 +722,11 @@ int vk_dlss_eval_present(VkCommandBuffer cb, VkImage in_img, VkImageView in_v, V
 
     int ok = sl_shim_evaluate(cb, &f);
     vkCmdPipelineBarrier2(cb, &dep);
+    if (ok && f.fg && tag_out_as_hudless) {
+        // Tag freshly upscaled zero-HUD color_out as kBufferTypeHUDLessColor AFTER DLSS SR writes it!
+        f.hudless = (SlShimImage){out_img, out_v, out_fmt, out_w, out_h, ou};
+        sl_shim_tag_fg(cb, &f);
+    }
     if (ok) {
         D.last_in_w = in_w; D.last_in_h = in_h;
         D.last_out_w = out_w; D.last_out_h = out_h;
@@ -698,15 +734,18 @@ int vk_dlss_eval_present(VkCommandBuffer cb, VkImage in_img, VkImageView in_v, V
         D.last_eval_frame = fidx;
         if (f.fg) __atomic_store_n(&D.fg_tagged_fid, fidx, __ATOMIC_RELEASE);
         if (D.eval_frames == 1 || (D.eval_frames % 600) == 0) {
-            rt_log("dlss: NVIDIA Streamline DLSS active (present-stage %ux%u -> %ux%u, mode=%d, frames=%llu)",
-                   in_w, in_h, out_w, out_h, f.mode, (unsigned long long)D.eval_frames);
+            rt_log("dlss: NVIDIA Streamline DLSS active (%s %ux%u -> %ux%u, mode=%d, hudless=%d, frames=%llu)",
+                   eng ? "Tier 1 engine-MV" : "present-stage", in_w, in_h, out_w, out_h, f.mode,
+                   (f.fg && tag_out_as_hudless) ? 1 : 0, (unsigned long long)D.eval_frames);
         }
     }
     return ok;
 }
 
 int vk_dlss_tag_fg_present(VkCommandBuffer cb, VkImage dep_img, VkImageView dep_v, VkImage mv_img, VkImageView mv_v,
-                           uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, int reset, uint32_t frame_id) {
+                           uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, int reset, uint32_t frame_id,
+                           const VkEngineMvFrame *eng, VkImage hl_img, VkImageView hl_v, VkFormat hl_fmt,
+                           uint32_t hl_w, uint32_t hl_h) {
     if (!(D.have & SL_SHIM_FG) || !vk_dlssg_frames() || menu_is_open() || !cb || !dep_img || !dep_v || !mv_img || !mv_v)
         return 0;
     if (in_w < 32 || in_h < 32 || out_w < 32 || out_h < 32) return 0;
@@ -720,19 +759,21 @@ int vk_dlss_tag_fg_present(VkCommandBuffer cb, VkImage dep_img, VkImageView dep_
     f.reset = reset ? 1 : 0;
     f.in_w = in_w; f.in_h = in_h; f.out_w = out_w; f.out_h = out_h;
     f.depth_inverted = 1;
-    f.mv_scale[0] = 1.0f / (float)in_w;
-    f.mv_scale[1] = 1.0f / (float)in_h;
+    f.mv_scale[0] = 1.0f / (float)(eng ? eng->w : in_w);
+    f.mv_scale[1] = 1.0f / (float)(eng ? eng->h : in_h);
     f.mv_invalid = 65504.0f;
     f.bb_rect[0] = 0; f.bb_rect[1] = 0; f.bb_rect[2] = (int32_t)out_w; f.bb_rect[3] = (int32_t)out_h;
-    set_identity4(f.view_to_clip); set_identity4(f.clip_to_view);
-    set_identity4(f.clip_to_prev_clip); set_identity4(f.prev_clip_to_clip); set_identity4(f.identity);
-    f.cam_up[1] = 1.0f; f.cam_right[0] = 1.0f; f.cam_fwd[2] = 1.0f;
-    f.near_plane = 0.1f; f.far_plane = 10000.0f;
-    f.fov = 1.0471975f; f.aspect = (float)out_w / (float)out_h;
-    uint32_t du = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    fill_engine_cam(&f, eng, out_w, out_h);
+    uint32_t du = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     uint32_t mu = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    uint32_t hu = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     f.depth = (SlShimImage){dep_img, dep_v, VK_FORMAT_D32_SFLOAT, in_w, in_h, du};
     f.mvec = (SlShimImage){mv_img, mv_v, VK_FORMAT_R16G16_SFLOAT, in_w, in_h, mu};
+    if (hl_img && hl_v && hl_w >= 32 && hl_h >= 32) {
+        f.hudless = (SlShimImage){hl_img, hl_v, hl_fmt, hl_w, hl_h, hu};
+    }
     f.fg = 1;
     int ok = sl_shim_tag_fg_nvn2(cb, &f);
     if (ok) {
