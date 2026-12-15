@@ -4,6 +4,18 @@ All notable changes to **SteelTemple MTF-ShadowRacket** (*Mario Tennis Fever* PC
 
 ---
 
+## [0.4.1] - 2026-12-15
+
+### Automatic Runtime NRO → `subsdk0` Setup Synthesis (#6) & Incremental Shader Prewarm Packing
+
+- **Fixed `FAIL subsdk0: Missing` on Fresh `.nup` & Loose Dumps (fixes [#6](https://github.com/STS78721/MTF-ShadowRacket/issues/6)):**
+  - *Mario Tennis Fever* v1.1.1's retail ExeFS ships 4 files (`main`, `main.npdm`, `rtld`, `sdk`), while Camelot's `basic.nrs` (`subsdk0`) resides compressed inside RomFS archive `42` and is loaded at boot via `nn::ro::LoadModule`.
+  - Added automatic Pure-Rust runtime NRO capture (`st-launcher` + `st-recomp nro-to-nso`): whenever Setup verifies the 4 retail ExeFS files without a pre-extracted `subsdk0`, it automatically runs a quick headless bootstrap pass (`TOTK_GPU=null` + `NS2_DUMP_NRO`), converts the captured `NRO0` into an exact SHA-256-verified `exefs/subsdk0`, and completes the full 3-module (`main`, `subsdk0`, `sdk`) build seamlessly across Windows and Linux / Steam Deck.
+- **Incremental Per-Batch Shader Prewarm Packing & O(1) Watchdog:**
+  - `st-recomp prewarm-shaders` now folds each batch's loose cache files into a temporary batch pack immediately after completion (preventing large loose-file buildup on NTFS/Defender), replaces recursive directory polling with an O(1) timestamp check, and streams live packing progress during final `shader-cache.pack` assembly.
+
+---
+
 ## [0.4.0] - 2026-12-14
 
 ### Tier 1 Native Engine Motion Vectors, Real Reverse-Z Depth & Pre-HUD `HUDLessColor` (#4), Native Internal Resolution & Render Scale
