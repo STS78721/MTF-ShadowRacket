@@ -173,6 +173,13 @@ struct FsrFgState {
     bool last_used_emv = false;
     bool emv_mode_logged = false;
 
+    // Supersampled Tier 1 engine-MV downscale targets (when emv.w > gw || emv.h > gh, e.g. 1440p/4K on 1080p)
+    VkImage emv_ds_depth = VK_NULL_HANDLE;
+    VmaAllocation emv_ds_depth_alloc = nullptr;
+    VkImage emv_ds_mv = VK_NULL_HANDLE;
+    VmaAllocation emv_ds_mv_alloc = nullptr;
+    uint32_t emv_ds_w = 0, emv_ds_h = 0;
+
     // Monotonic per-frame ID & telemetry
     uint64_t frame_id = 0;
     uint64_t prep_frames = 0;
@@ -618,10 +625,51 @@ bool ensure_hudless_locked(FsrFgState &s, const VkCtx *c, uint32_t w, uint32_t h
     return true;
 }
 
+void free_emv_ds_locked(FsrFgState &s, const VkCtx *c) {
+    if (c && c->vma) {
+        if (s.emv_ds_depth) vmaDestroyImage(c->vma, s.emv_ds_depth, s.emv_ds_depth_alloc);
+        if (s.emv_ds_mv) vmaDestroyImage(c->vma, s.emv_ds_mv, s.emv_ds_mv_alloc);
+    }
+    s.emv_ds_depth = VK_NULL_HANDLE;
+    s.emv_ds_depth_alloc = nullptr;
+    s.emv_ds_mv = VK_NULL_HANDLE;
+    s.emv_ds_mv_alloc = nullptr;
+    s.emv_ds_w = s.emv_ds_h = 0;
+}
+
+bool ensure_emv_ds_locked(FsrFgState &s, const VkCtx *c, uint32_t w, uint32_t h) {
+    if (s.emv_ds_depth && s.emv_ds_mv && s.emv_ds_w == w && s.emv_ds_h == h) return true;
+    free_emv_ds_locked(s, c);
+    VmaAllocationCreateInfo ai{};
+    ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    VkImageCreateInfo di{};
+    di.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    di.imageType = VK_IMAGE_TYPE_2D;
+    di.format = VK_FORMAT_R32_SFLOAT;
+    di.extent = {w, h, 1};
+    di.mipLevels = 1;
+    di.arrayLayers = 1;
+    di.samples = VK_SAMPLE_COUNT_1_BIT;
+    di.tiling = VK_IMAGE_TILING_OPTIMAL;
+    di.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    di.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vmaCreateImage(c->vma, &di, &ai, &s.emv_ds_depth, &s.emv_ds_depth_alloc, nullptr) != VK_SUCCESS) return false;
+    VkImageCreateInfo mi = di;
+    mi.format = VK_FORMAT_R16G16_SFLOAT;
+    if (vmaCreateImage(c->vma, &mi, &ai, &s.emv_ds_mv, &s.emv_ds_mv_alloc, nullptr) != VK_SUCCESS) {
+        free_emv_ds_locked(s, c);
+        return false;
+    }
+    s.emv_ds_w = w;
+    s.emv_ds_h = h;
+    return true;
+}
+
 void free_eng_images_locked(FsrFgState &s, const VkCtx *c) {
     if (!c || !c->vma) return;
     free_eng_gate_images_locked(s, c);
     free_hudless_locked(s, c);
+    free_emv_ds_locked(s, c);
     for (uint32_t i = 0; i < FsrFgState::kEngSlots; i++) {
         auto &e = s.eng[i];
         if (c->device && e.depth_view) vkDestroyImageView(c->device, e.depth_view, nullptr);
@@ -1360,7 +1408,7 @@ int vk_fsr_fg_record_prepare(const VkCtx *c, VkCommandBuffer cb, VkImage present
     VkEngineMvFrame emv{};
     bool use_emv = false;
     if (!use_eng && frame > 0) {
-        if (vk_engine_mv_prepare(cb, frame, 0, &emv) && emv.w >= 32 && emv.h >= 32 && emv.w <= w && emv.h <= h) {
+        if (vk_engine_mv_prepare(cb, frame, 0, &emv) && emv.w >= 32 && emv.h >= 32) {
             use_emv = true;
         }
     }
@@ -1604,13 +1652,44 @@ int vk_fsr_fg_record_prepare(const VkCtx *c, VkCommandBuffer cb, VkImage present
             s.frame_id = 0;
             do_reset = true;
         }
-        // emv.depth_r32 is already in SHADER_READ_ONLY_OPTIMAL; transition emv.mv from GENERAL -> SHADER_READ_ONLY_OPTIMAL.
-        img_barrier(cb, emv.mv, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
-                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, ALL, RW, CS, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        const bool emv_downscale = (emv.w > (uint32_t)gw || emv.h > (uint32_t)gh);
+        if (emv_downscale && ensure_emv_ds_locked(s, c, (uint32_t)gw, (uint32_t)gh)) {
+            img_barrier(cb, emv.depth_r32, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ALL, RW, XF, VK_ACCESS_2_TRANSFER_READ_BIT);
+            img_barrier(cb, emv.mv, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ALL, RW, XF, VK_ACCESS_2_TRANSFER_READ_BIT);
+            img_barrier(cb, s.emv_ds_depth, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ALL, RW, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            img_barrier(cb, s.emv_ds_mv, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ALL, RW, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            VkImageBlit db{};
+            db.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            db.srcOffsets[1] = {(int32_t)emv.w, (int32_t)emv.h, 1};
+            db.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            db.dstOffsets[1] = {gw, gh, 1};
+            vkCmdBlitImage(cb, emv.depth_r32, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.emv_ds_depth,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &db, VK_FILTER_NEAREST);
+            vkCmdBlitImage(cb, emv.mv, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.emv_ds_mv,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &db, VK_FILTER_LINEAR);
+            img_barrier(cb, emv.depth_r32, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, XF, VK_ACCESS_2_TRANSFER_READ_BIT, ALL, RW);
+            img_barrier(cb, emv.mv, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_IMAGE_LAYOUT_GENERAL, XF, VK_ACCESS_2_TRANSFER_READ_BIT, ALL, RW);
+            img_barrier(cb, s.emv_ds_depth, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT, CS,
+                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            img_barrier(cb, s.emv_ds_mv, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT, CS,
+                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        } else {
+            // emv.depth_r32 is already in SHADER_READ_ONLY_OPTIMAL; transition emv.mv from GENERAL -> SHADER_READ_ONLY_OPTIMAL.
+            img_barrier(cb, emv.mv, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, ALL, RW, CS, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        }
         if (!s.emv_mode_logged) {
             s.emv_mode_logged = true;
-            rt_log("fsr_fg: Tier 1 Native Engine MVs + HUDLessColor active (%ux%u -> rect %d,%d %dx%d on %ux%u, hudless=%d, upscaled_hl=%d)",
-                   emv.w, emv.h, gx, gy, gw, gh, w, h, (int)use_hudless, (int)emv_upscaled_hl);
+            rt_log("fsr_fg: Tier 1 Native Engine MVs + HUDLessColor active (%ux%u -> rect %d,%d %dx%d on %ux%u, ds=%d, hudless=%d, upscaled_hl=%d)",
+                   emv.w, emv.h, gx, gy, gw, gh, w, h, (int)emv_downscale, (int)use_hudless, (int)emv_upscaled_hl);
         }
         s.tier1_frames.fetch_add(1, std::memory_order_relaxed);
     } else {
@@ -1793,12 +1872,19 @@ int vk_fsr_fg_record_prepare(const VkCtx *c, VkCommandBuffer cb, VkImage present
     } else if (use_emv) {
         const VkImageUsageFlags emv_u =
             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-        prep.renderSize = {emv.w, emv.h};
+        const bool ds = (emv.w > (uint32_t)gw || emv.h > (uint32_t)gh) && s.emv_ds_depth && s.emv_ds_mv &&
+                        s.emv_ds_w == (uint32_t)gw && s.emv_ds_h == (uint32_t)gh;
+        const VkImageUsageFlags ds_u =
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        prep.renderSize = ds ? FfxApiDimensions2D{(uint32_t)gw, (uint32_t)gh} : FfxApiDimensions2D{emv.w, emv.h};
         prep.jitterOffset = {0.0f, 0.0f};
-        prep.motionVectorScale = {1.0f, 1.0f};
-        prep.depth = make_ffx_res(emv.depth_r32, VK_FORMAT_R32_SFLOAT, emv.w, emv.h, emv_u,
+        prep.motionVectorScale = ds ? FfxApiFloatCoords2D{(float)gw / (float)emv.w, (float)gh / (float)emv.h}
+                                    : FfxApiFloatCoords2D{1.0f, 1.0f};
+        prep.depth = make_ffx_res(ds ? s.emv_ds_depth : emv.depth_r32, VK_FORMAT_R32_SFLOAT,
+                                  prep.renderSize.width, prep.renderSize.height, ds ? ds_u : emv_u,
                                   FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
-        prep.motionVectors = make_ffx_res(emv.mv, VK_FORMAT_R16G16_SFLOAT, emv.w, emv.h, emv_u,
+        prep.motionVectors = make_ffx_res(ds ? s.emv_ds_mv : emv.mv, VK_FORMAT_R16G16_SFLOAT,
+                                          prep.renderSize.width, prep.renderSize.height, ds ? ds_u : emv_u,
                                           FFX_API_RESOURCE_STATE_COMPUTE_READ, false);
         prep.cameraNear = emv.near_plane > 1e-4f ? emv.near_plane : 0.1f;
         prep.cameraFar = emv.far_plane > prep.cameraNear ? emv.far_plane : FLT_MAX;

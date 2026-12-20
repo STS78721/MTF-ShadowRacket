@@ -797,6 +797,29 @@ static VkFormatFeatureFlags sampled_features_of(VkFormat f) {
     return p.optimalTilingFeatures;
 }
 
+static int vk_fmt_compressed_compat(VkFormat a, VkFormat b) {
+    if (a == b) return 1;
+    switch (a) {
+    case VK_FORMAT_BC1_RGB_UNORM_BLOCK:  return b == VK_FORMAT_BC1_RGB_SRGB_BLOCK;
+    case VK_FORMAT_BC1_RGB_SRGB_BLOCK:   return b == VK_FORMAT_BC1_RGB_UNORM_BLOCK;
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: return b == VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
+    case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:  return b == VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+    case VK_FORMAT_BC2_UNORM_BLOCK:      return b == VK_FORMAT_BC2_SRGB_BLOCK;
+    case VK_FORMAT_BC2_SRGB_BLOCK:       return b == VK_FORMAT_BC2_UNORM_BLOCK;
+    case VK_FORMAT_BC3_UNORM_BLOCK:      return b == VK_FORMAT_BC3_SRGB_BLOCK;
+    case VK_FORMAT_BC3_SRGB_BLOCK:       return b == VK_FORMAT_BC3_UNORM_BLOCK;
+    case VK_FORMAT_BC7_UNORM_BLOCK:      return b == VK_FORMAT_BC7_SRGB_BLOCK;
+    case VK_FORMAT_BC7_SRGB_BLOCK:       return b == VK_FORMAT_BC7_UNORM_BLOCK;
+    case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK:  return b == VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK;
+    case VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK:   return b == VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
+    case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK: return b == VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK;
+    case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK:  return b == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK;
+    case VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK: return b == VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK;
+    case VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK:  return b == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK;
+    default: return 0;
+    }
+}
+
 static VkFormat sampled_view_format(const VkTexImage *img, const view_t *v, int hv, int storage, TexVkFormat *vf_out,
                                     int *used_vf) {
     if (vf_out) memset(vf_out, 0, sizeof *vf_out);
@@ -807,12 +830,21 @@ static VkFormat sampled_view_format(const VkTexImage *img, const view_t *v, int 
         else if (fmt == VK_FORMAT_B8G8R8A8_SRGB) fmt = VK_FORMAT_B8G8R8A8_UNORM;
         return fmt;
     }
-    if (hv && v->set_format && !img->block_views && (img->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
+    if (hv && v->set_format && (img->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
         TexVkFormat vf;
         if (tex_vk_format(v->format, &vf) && !vf.depth && !vf.stencil && !vf.expand_rgb) {
-            if (vf.astc_bw && (fmt == VK_FORMAT_R8G8B8A8_UNORM || fmt == VK_FORMAT_R8G8B8A8_SRGB)) {
+            if (vf.astc_bw) {
+                if (fmt == VK_FORMAT_R8G8B8A8_UNORM || fmt == VK_FORMAT_R8G8B8A8_SRGB)
+                    fmt = vf.astc_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+                else if (fmt == VK_FORMAT_BC3_UNORM_BLOCK || fmt == VK_FORMAT_BC3_SRGB_BLOCK)
+                    fmt = vf.astc_srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+                else if (vk_fmt_compressed_compat(fmt, vf.vk))
+                    fmt = vf.vk;
+            } else if (vk_fmt_compressed_compat(fmt, vf.vk)) {
                 fmt = vf.vk;
-            } else if (!vf.astc_bw && !vk_fmt_is_compressed(fmt) && !vk_fmt_is_compressed(vf.vk) &&
+                if (vf_out) *vf_out = vf;
+                if (used_vf) *used_vf = 1;
+            } else if (!img->block_views && !vk_fmt_is_compressed(fmt) && !vk_fmt_is_compressed(vf.vk) &&
                        vk_fmt_bytes(fmt) && vk_fmt_bytes(fmt) == vk_fmt_bytes(vf.vk)) {
                 fmt = vf.vk;
                 if (vf_out) *vf_out = vf;

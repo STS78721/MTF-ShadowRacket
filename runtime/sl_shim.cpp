@@ -122,12 +122,20 @@ void add(const char **list, uint32_t &n, uint32_t cap, const char *const *ext, u
 extern "C" int sl_shim_init(const wchar_t *dir, int want_fg) {
     if (g_init) return 1;
     wchar_t path[MAX_PATH];
+    wchar_t bin_dir[MAX_PATH];
+    const wchar_t *sl_dir = dir;
     _snwprintf(path, MAX_PATH, L"%ls\\sl.interposer.dll", dir);
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+        _snwprintf(bin_dir, MAX_PATH, L"%ls\\bin", dir);
+        _snwprintf(path, MAX_PATH, L"%ls\\sl.interposer.dll", bin_dir);
+        if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) sl_dir = bin_dir;
+    }
     if (!g_mod) g_mod = LoadLibraryW(path);
     if (!g_mod) {
         rt_log("dlss: sl.interposer.dll not found beside executable: Streamline DLSS unavailable");
         return 0;
     }
+    dir = sl_dir;
     if (!load(p_init, "slInit") || !load(p_shutdown, "slShutdown") || !load(p_supported, "slIsFeatureSupported") ||
         !load(p_reqs, "slGetFeatureRequirements") || !load(p_vkinfo, "slSetVulkanInfo") ||
         !load(p_feature_fn, "slGetFeatureFunction") || !load(p_token, "slGetNewFrameToken") ||

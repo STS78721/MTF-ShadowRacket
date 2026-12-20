@@ -318,13 +318,16 @@ static void window_main(void *arg) {
     // first WM_ACTIVATEAPP, so loading goes on, and keyboard input waits for the foreground (input_win.c). Its taskbar
     // button flashes until it is brought up, and TOTK_FULLSCREEN waits for that first activation.
     // TOTK_BACKGROUND_WINDOW=1 (test runs): no flashing, never fullscreen at start, and F11 keeps the window's place.
-    int background = g_background = cfg_get("TOTK_BACKGROUND_WINDOW") && atoi(cfg_get("TOTK_BACKGROUND_WINDOW"));
+    // TOTK_HEADLESS=1 (automated runs): invisible layered offscreen window with zero focus/taskbar flash.
+    int headless = cfg_get("TOTK_HEADLESS") && atoi(cfg_get("TOTK_HEADLESS"));
+    int background = g_background = headless || (cfg_get("TOTK_BACKGROUND_WINDOW") && atoi(cfg_get("TOTK_BACKGROUND_WINDOW")));
     wchar_t title_w[128];
     const char *dn = game_profile()->display_name;
     swprintf(title_w, sizeof title_w / sizeof title_w[0], L"%hs", (dn && *dn) ? dn : "Universal NS2 Title");
     int start_fs = !background && cfg_fullscreen();
-    int wx = CW_USEDEFAULT, wy = CW_USEDEFAULT, ww = ow, wh = oh;
+    int wx = headless ? -32000 : CW_USEDEFAULT, wy = headless ? -32000 : CW_USEDEFAULT, ww = ow, wh = oh;
     DWORD wstyle = WND_STYLE;
+    DWORD wex = headless ? (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED) : 0;
     if (start_fs) {
         MONITORINFO mi = {sizeof mi};
         if (GetMonitorInfoW(MonitorFromPoint((POINT){0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi)) {
@@ -346,7 +349,7 @@ static void window_main(void *arg) {
             start_fs = 0;
         }
     }
-    g_hwnd = CreateWindowExW(0, wc.lpszClassName, title_w, wstyle, wx, wy, ww, wh, NULL,
+    g_hwnd = CreateWindowExW(wex, wc.lpszClassName, title_w, wstyle, wx, wy, ww, wh, NULL,
                              NULL, inst, NULL);
     if (!g_hwnd) {
         rt_log("gfx: CreateWindowEx failed (%lu)", GetLastError());
@@ -359,7 +362,12 @@ static void window_main(void *arg) {
         ImmAssociateContext(g_hwnd, NULL);
         // The frame was measured at the system DPI; the window may have opened on a monitor at another scale.
         plat_xchg32(&g_dpi, (int32_t)GetDpiForWindow(g_hwnd));
-        if (!start_fs) {
+        if (headless) {
+            outer_size(g_hwnd, cw, ch, &ow, &oh);
+            SetLayeredWindowAttributes(g_hwnd, 0, 0, LWA_ALPHA);
+            SetWindowPos(g_hwnd, HWND_BOTTOM, -32000, -32000, ow, oh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            rt_log("gfx: headless invisible offscreen window ready (%dx%d at -32000,-32000, alpha=0)", cw, ch);
+        } else if (!start_fs) {
             outer_size(g_hwnd, cw, ch, &ow, &oh);
             SetWindowPos(g_hwnd, HWND_BOTTOM, 0, 0, ow, oh, SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         } else {

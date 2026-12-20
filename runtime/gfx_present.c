@@ -702,7 +702,8 @@ static void present_flip_entry_locked(const PendingFlip *pf) {
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
         return;
     }
-    if (g_sc_dlssg) vk_dlssg_on_present(g_sc_ext.width, g_sc_ext.height, g_sc_n, menu_is_open(), (uint32_t)cur_pid);
+    int fg_paused_pres = menu_is_open() || codec_video_active();
+    if (g_sc_dlssg) vk_dlssg_on_present(g_sc_ext.width, g_sc_ext.height, g_sc_n, fg_paused_pres, (uint32_t)cur_pid);
     int sl_reflex = vk_dlssg_reflex();
     if (sl_reflex) vk_dlss_pcl_marker(4, (uint32_t)cur_pid);
     else vk_reflex_marker(4);   // VK_LATENCY_MARKER_PRESENT_START_NV (+ XeLL if active)
@@ -1318,6 +1319,14 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     VkPipelineStageFlags2 last_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
     VkAccessFlags2 last_write = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     // Capture clean game picture (before ImGui overlay) into Intel XeSS-FG, AMD Native FSR-FG, or GPU optical-flow FG.
+    int vid_active = codec_video_active();
+    static int s_prev_vid_active;
+    if (vid_active != s_prev_vid_active) {
+        s_prev_vid_active = vid_active;
+        rt_log("fg: 2D fullscreen video %s -> frame generation %s",
+               vid_active ? "started" : "ended", vid_active ? "paused" : "resumed");
+    }
+    int fg_paused = menu_is_open() || vid_active;
     int fg_ready = 0, fg_prev = -1, fg_cur = -1;
     if (g_xefg_mode) {
         vk_xefg_record_mv(cb, c, dst, last, last_stage, last_write, xf_slot, g_sc_ext.width, g_sc_ext.height,
@@ -1328,9 +1337,9 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         last_write = 0;
     } else if (g_sc_is_fsr_fg) {
         vk_fsr_fg_record_prepare(c, cb, dst, last, g_sc_fmt, g_sc_ext.width, g_sc_ext.height, to, explicit_frame,
-                                 overlay, menu_is_open(), 0.0f, 0);
+                                 overlay, fg_paused, 0.0f, 0);
         __atomic_store_n(&g_fg_hist_ready, 0, __ATOMIC_RELAXED);
-    } else if (!g_sc_dlssg && vk_fg_active_multiplier() > 1) {
+    } else if (!g_sc_dlssg && !fg_paused && vk_fg_active_multiplier() > 1) {
         sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, last_stage, last_write,
                      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
         fg_ready = vk_fg_capture_record(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -1387,7 +1396,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     } else {
-        if (g_sc_dlssg) vk_dlssg_on_blit(cb, g_sc_ext.width, g_sc_ext.height, menu_is_open());
+        if (g_sc_dlssg) vk_dlssg_on_blit(cb, g_sc_ext.width, g_sc_ext.height, fg_paused);
         sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, last_stage, last_write, VK_PIPELINE_STAGE_2_NONE, 0);
     }
     vk_crumb(cb, VK_CRUMB_PRESENT_END, crumb);

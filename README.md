@@ -2,11 +2,11 @@
 
 <img src="runtime/mtf.png" width="128" height="128" alt="MTF ShadowRacket" />
 
-# SteelTemple · MTF ShadowRacket `v0.4.1`
+# SteelTemple · MTF ShadowRacket `v0.4.2`
 
 **100% Pure-Rust Native PC Static Recompilation of *Mario Tennis Fever* (Nintendo Switch 2)**
 
-[![Release](https://img.shields.io/badge/release-v0.4.1-a8f03a?style=flat-square)](https://github.com/STS78721/MTF-ShadowRacket/releases/tag/v0.4.1)
+[![Release](https://img.shields.io/badge/release-v0.4.2-a8f03a?style=flat-square)](https://github.com/STS78721/MTF-ShadowRacket/releases/tag/v0.4.2)
 [![Toolchain](https://img.shields.io/badge/toolchain-100%25%20Pure%20Rust-orange?style=flat-square&logo=rust)](https://github.com/STS78721/MTF-ShadowRacket/releases)
 [![Vulkan](https://img.shields.io/badge/Vulkan-1.4%20%2F%201.3-ac162c?style=flat-square&logo=vulkan)](https://github.com/STS78721/MTF-ShadowRacket/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20%2F%20Steam%20Deck-30d170?style=flat-square)](https://github.com/STS78721/MTF-ShadowRacket/releases)
@@ -21,13 +21,18 @@
 
 ---
 
-## What's New in `v0.4.1`
+## What's New in `v0.4.2`
 
-- **Fixed `FAIL subsdk0: Missing` on Fresh `.nup` & Loose Dumps (fixes [#6](https://github.com/STS78721/MTF-ShadowRacket/issues/6)):**
-  - *Mario Tennis Fever* v1.1.1's retail ExeFS contains 4 files (`main`, `main.npdm`, `rtld`, `sdk`) while `subsdk0` (`basic.nrs`) lives inside RomFS archive `42`. `MTFLauncher` + `st-recomp` now automatically run a quick headless NRO capture pass on first Setup, synthesize a SHA-256-verified `subsdk0`, and complete the full 3-module build out of the box on both Windows and Linux / Steam Deck.
-- **Incremental Per-Batch Shader Prewarm Packing:**
-  - `PREWARM SHADERS` now folds loose cache files incrementally after each batch and streams live progress during final `shader-cache.pack` assembly, avoiding large loose-file buildup and watchdog timeouts.
-- **Includes all `v0.4.0` & `v0.3.x` features:** Tier 1 Native Engine Motion Vectors + real Reverse-Z depth + pre-HUD `HUDLessColor` ([#4](https://github.com/STS78721/MTF-ShadowRacket/issues/4)), native internal resolution + upscaler presets + custom render scale (`33%`–`150%`), all-court Cascade-0 shadow & deferred-tile fixes, smooth 1440p VP9 cutscene playback ([#5](https://github.com/STS78721/MTF-ShadowRacket/issues/5)), restored PBR metallic/reflection-probe cubemap lighting ([#3](https://github.com/STS78721/MTF-ShadowRacket/issues/3)), Native 4K (`3840×2160`), 100% Pure-Rust pipeline (`MTFLauncher`, `st-recomp`, offline `ns2_xlate`), full multi-vendor upscaling / frame generation / low-latency stack, opt-in Experimental Frame Warp (off by default), tear-free `FIFO` default, Vulkan 1.4 fast-path, universal `x86-64-v2` runtime, Windows MSVC Setup Wizard & Linux/Steam Deck AppImage.
+- **Supersampled Tier 1 AMD FSR Frame Generation & Pre-HUD `HUDLessColor` (fixes [#4](https://github.com/STS78721/MTF-ShadowRacket/issues/4)):**
+  - When internal resolution exceeds your display/swapchain size (e.g., `2160p` + `DLSS Quality` → `2560×1440` internal on a `1920×1080` monitor), AMD Native Vulkan FSR-FG now automatically downscales Tier 1 engine depth and pixel-scaled motion vectors to the swapchain rect so **Tier 1 Native Engine MVs + `HUDLessColor`** stay 100% active (`ds=1, hudless=1`) with crisp HUDs, prompts, and rackets instead of dropping to post-HUD optical flow.
+- **Zero-Drop 1440p VP9 Cutscenes & Automatic FG Pause During Fullscreen 2D Video (fixes [#5](https://github.com/STS78721/MTF-ShadowRacket/issues/5)):**
+  - Fixed Switch 2 SDK 20 VP9 packet drops during the `2560×1440` opening cutscene by expanding the input queue (`QUEUED=64`, high watermark `4`) with mutex-serialized `SubmissionReadyEvent` signalling (`0` corrupt/dropped VP9 packets and exact PTS pacing).
+  - Automatically pauses Frame Generation (DLSS-G, AMD FSR-FG, Optical-Flow FG) during fullscreen `>= 720p` 2D video playback and resumes cleanly with a fresh history reset when gameplay returns (while leaving smaller `960×540` preview clips unaffected).
+- **Character Select Preview Freeze Fix (fixes [#7](https://github.com/STS78721/MTF-ShadowRacket/issues/7)):**
+  - Decoder teardown and rapid preview re-initialization (`ov_vp9_fini` / `vp9_init` / `h264_init`) now collect and signal all pending `nn::syncpt::sdk` waiters outside the decoder locks, and `event_tab` capacity has been raised `64 → 256` to prevent freezes when rapidly switching character/court previews.
+- **Zero-Copy Loose-Folder RomFS (`TOTKRFS3`), `NoContraction` FMZ Precision & External-Updater DLSS Safety:**
+  - Added direct in-place loose-folder `romfs/` reading (`TOTKRFS3`) alongside direct `.nup` (`TOTKRFS2`) and packed `romfs.bin` (`TOTKRFS1`), `spirv_fmz()` `NoContraction` propagation + capped FMZ log spam, compressed texture format view parity, `bin\` Streamline DLL fallback, and clean `ENGINE_MV` settings registration (`0` config warnings).
+- **Includes all `v0.4.1` & `v0.3.x` features:** Automatic runtime NRO → `subsdk0` setup synthesis ([#6](https://github.com/STS78721/MTF-ShadowRacket/issues/6)), Tier 1 Native Engine Motion Vectors + real Reverse-Z depth, native internal resolution + upscaler presets + custom render scale (`33%`–`150%`), all-court Cascade-0 shadow & deferred-tile fixes, restored PBR metallic/reflection-probe cubemap lighting ([#3](https://github.com/STS78721/MTF-ShadowRacket/issues/3)), Native 4K (`3840×2160`), 100% Pure-Rust pipeline, full multi-vendor upscaling / frame generation / low-latency stack, tear-free `FIFO` default, Vulkan 1.4 fast-path, universal `x86-64-v2` runtime, Windows MSVC Setup Wizard & Linux/Steam Deck AppImage.
 
 ---
 
@@ -51,17 +56,17 @@
 ## Quick Start
 
 ### Windows (Zero Prerequisites)
-1. Download **`SteelTemple-MTF-ShadowRacket-0.4.1-Full-Setup-Wizard.exe`** (or **`Portable-StandAlone.zip`**) from [Releases](https://github.com/STS78721/MTF-ShadowRacket/releases/tag/v0.4.1).
+1. Download **`SteelTemple-MTF-ShadowRacket-0.4.2-Full-Setup-Wizard.exe`** (or **`Portable-StandAlone.zip`**) from [Releases](https://github.com/STS78721/MTF-ShadowRacket/releases/tag/v0.4.2).
 2. Run the Setup Wizard (or extract the portable archive) and open **`MTFLauncher.exe`**.
 3. In **Setup & Build**, select your *Mario Tennis Fever* v1.1.1 `.nup` or unpacked `exefs/` + `romfs/` dump folder and click **Build**.
 4. Click **Play**, and press **`F1`** (or **`Back + Y`** on controller) anytime in-game to change resolution, render scale, upscaling, frame generation, low latency, and menu themes live.
 
 ### Linux & Steam Deck
-1. Download **`SteelTemple-MTF-ShadowRacket-0.4.1-x86_64.AppImage`** from [Releases](https://github.com/STS78721/MTF-ShadowRacket/releases/tag/v0.4.1).
+1. Download **`SteelTemple-MTF-ShadowRacket-0.4.2-x86_64.AppImage`** from [Releases](https://github.com/STS78721/MTF-ShadowRacket/releases/tag/v0.4.2).
 2. Make it executable and launch:
    ```bash
-   chmod +x SteelTemple-MTF-ShadowRacket-0.4.1-x86_64.AppImage
-   ./SteelTemple-MTF-ShadowRacket-0.4.1-x86_64.AppImage
+   chmod +x SteelTemple-MTF-ShadowRacket-0.4.2-x86_64.AppImage
+   ./SteelTemple-MTF-ShadowRacket-0.4.2-x86_64.AppImage
    ```
 3. Self-contained Steam Runtime 3 AppImage with native Steam Deck FSR 4.1.2 INT8 Lite / FSR 3.1.6 support.
 

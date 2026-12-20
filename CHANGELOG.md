@@ -4,6 +4,25 @@ All notable changes to **SteelTemple MTF-ShadowRacket** (*Mario Tennis Fever* PC
 
 ---
 
+## [0.4.2] - 2026-12-20
+
+### Supersampled Tier 1 AMD FSR-FG (#4), Zero-Drop 1440p VP9 Cutscenes & 2D Video FG Pause (#5), Character Select Freeze Fix (#7) & `TOTKRFS3` Loose RomFS
+
+- **Fixed Supersampled Tier 1 AMD FSR Frame Generation & `HUDLessColor` Rejection (fixes [#4](https://github.com/STS78721/MTF-ShadowRacket/issues/4)):**
+  - Removed the `emv.w <= w && emv.h <= h` block in `runtime/vk_fsr_fg.cpp` and added reusable `emv_ds_depth` (`R32_SFLOAT`, `NEAREST`) and `emv_ds_mv` (`R16G16_SFLOAT`, `LINEAR`) downscale targets scaled to the swapchain rect with matching `motionVectorScale = {gw / emv.w, gh / emv.h}`.
+  - Verified at `1920×1080` swapchain + `2160p` / `DLSS Quality` (`2560×1440` internal) + `AMD FSR-FG 2x`: Tier 1 stays active (`ds=1, hudless=1, errors=0`) instead of falling back to blurry post-HUD optical flow.
+- **Fixed 1440p VP9 Packet Drops & Paused Frame Generation During Fullscreen 2D Video (fixes [#5](https://github.com/STS78721/MTF-ShadowRacket/issues/5)):**
+  - Expanded the VP9 decoder input queue (`QUEUED = 64`, high watermark `4`) with mutex-serialized `SubmissionReadyEvent` signal/clear (`ready_mu`) in `runtime/ov_codec.c`, eliminating `R_NOT_READY` packet drops and cascading `Decode failed. Frame data is corrupted.` errors during the `2560×1440` opening cutscene.
+  - Added `codec_video_active()` (`>= 1280×720`, 1 s hold, cleared on decoder teardown) and wired `fg_paused = menu_is_open() || codec_video_active()` across DLSS-G, AMD FSR-FG, and Optical-Flow FG in `runtime/gfx_present.c`, pausing FG cleanly during fullscreen 2D cutscenes and resuming with a fresh history reset when gameplay starts.
+- **Fixed Character Select Preview Freeze (fixes [#7](https://github.com/STS78721/MTF-ShadowRacket/issues/7)):**
+  - Added `dec_free_collect()` in `runtime/ov_codec.c` so `vp9_init()`, `h264_init()`, and `ov_vp9_fini()` collect and signal all pending `nn::syncpt::sdk` waiters outside the decoder mutexes instead of deadlocking rapid preview switches; expanded `event_tab` capacity from `64` to `256`.
+- **Cross-Title Runtime & Storage Parity:**
+  - Added direct in-place loose-folder (`romfs/`) reading (`TOTKRFS3`) in `runtime/romfs.c` and `MTFLauncher` (`crates/st-launcher/src/pipeline.rs`).
+  - Added `spirv_fmz()` `NoContraction` propagation + capped `FMZ rewrite` log spam (`runtime/vk_pipeline.c`), compressed texture view compatibility (`runtime/vk_exec_draw.c`), `bin\` Streamline DLL fallback (`runtime/sl_shim.cpp`), and `ENGINE_MV` / `ENGINE_MV_DEBUG` table rows (`runtime/cfg.c`, `0` config warnings).
+  - Verified Linux x86-64 fiber stack alignment (`top - 11`), `x86-64-v2` runtime (`0` unguarded AVX/AVX2), `--selftest`, and `--probe-gfx-abi`.
+
+---
+
 ## [0.4.1] - 2026-12-15
 
 ### Automatic Runtime NRO → `subsdk0` Setup Synthesis (#6) & Incremental Shader Prewarm Packing

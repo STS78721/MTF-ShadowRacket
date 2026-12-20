@@ -1657,21 +1657,24 @@ static uint32_t *spv_override(const uint32_t *w, uint64_t words, uint64_t *out_w
 // 3 = every stage. NULL when nothing is rewritten.
 static uint32_t *spirv_fmz(const uint32_t *w, uint64_t n, int mode, uint64_t *out_n, unsigned *n_mul, unsigned *n_fma) {
     enum { OP_EXT_INST_IMPORT = 11, OP_EXT_INST = 12, OP_TYPE_BOOL = 20, OP_FMUL = 133, OP_FORD_EQUAL = 180,
-           OP_LOGICAL_OR = 166, OP_SELECT = 169, EXT_FMA = 50 };
+           OP_LOGICAL_OR = 166, OP_SELECT = 169, OP_DECORATE = 71, DEC_NO_CONTRACTION = 42, EXT_FMA = 50 };
     if (n < 5) return NULL;
     uint32_t bound = w[3], glsl = 0, model = ~0u, boolt[5] = {0}, nb = bound;
     uint32_t *comps = calloc(bound, 4), *f32 = calloc(bound, 4), *nullc = calloc(bound, 4), *need = calloc(bound, 4);
+    uint8_t *has_nc = calloc(bound, 1), *need_nc = calloc(bound, 1);
+    uint32_t *nc_t = calloc(bound, 4);
     uint32_t *o = NULL;
     uint32_t need_bool[5] = {0}, newbool[5] = {0};
     uint64_t fn_at = 0, extra = 0;
     unsigned mul = 0, fma = 0;
-    int ok = comps && f32 && nullc && need;
+    int ok = comps && f32 && nullc && need && has_nc && need_nc && nc_t;
     for (uint64_t i = 5; ok && i < n;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
         if (!len || i + len > n) { ok = 0; break; }
         const uint32_t *a = w + i + 1;
         if (op == SPV_OP_ENTRY_POINT && len >= 3 && model == ~0u) model = a[0];
         else if (op == OP_EXT_INST_IMPORT && len >= 3 && a[0] < bound && !strcmp((const char *)(a + 1), "GLSL.std.450")) glsl = a[0];
+        else if (op == OP_DECORATE && len >= 3 && a[0] < bound && a[1] == DEC_NO_CONTRACTION) has_nc[a[0]] = 1;
         else if (op == OP_TYPE_BOOL && len == 2 && a[0] < bound) boolt[1] = a[0];
         else if (op == SPV_OP_TYPE_FLOAT && len >= 3 && a[0] < bound && a[1] == 32) f32[a[0]] = 1, comps[a[0]] = 1;
         else if (op == SPV_OP_TYPE_VECTOR && len == 4 && a[0] < bound && a[1] < bound && f32[a[1]] && a[2] >= 2 && a[2] <= 4)
@@ -1685,19 +1688,37 @@ static uint32_t *spirv_fmz(const uint32_t *w, uint64_t n, int mode, uint64_t *ou
         } else if ((op == OP_FMUL && len == 5) || (op == OP_EXT_INST && len == 8 && glsl && a[2] == glsl && a[3] == EXT_FMA)) {
             if (a[0] < bound && f32[a[0]]) {
                 need[a[0]] = 1, need_bool[comps[a[0]]] = 1;
+                if (a[1] < bound && has_nc[a[1]] && !need_nc[a[1]]) need_nc[a[1]] = 1, extra += 3;
                 if (op == OP_FMUL) mul++, extra += 21; else fma++, extra += 21;
             }
         }
         i += len;
     }
-    if (!ok || !fn_at || !(mul + fma)) { free(comps), free(f32), free(nullc), free(need); return NULL; }
+    if (!ok || !fn_at || !(mul + fma)) {
+        free(comps), free(f32), free(nullc), free(need), free(has_nc), free(need_nc), free(nc_t);
+        return NULL;
+    }
     for (int c = 2; c <= 4; c++) if (need_bool[c]) need_bool[1] = 1;
     for (int c = 1; c <= 4; c++) if (need_bool[c] && !boolt[c]) newbool[c] = boolt[c] = nb++, extra += c == 1 ? 2 : 4;
     for (uint32_t t = 1; t < bound; t++) if (need[t] && !nullc[t]) nullc[t] = nb++, need[t] = 2, extra += 3;
+    for (uint32_t r = 1; r < bound; r++) if (need_nc[r]) nc_t[r] = nb++;
     o = malloc((n + extra + 8 * 4) * 4);
-    if (!o) { free(comps), free(f32), free(nullc), free(need); return NULL; }
+    if (!o) {
+        free(comps), free(f32), free(nullc), free(need), free(has_nc), free(need_nc), free(nc_t);
+        return NULL;
+    }
     uint64_t p = 0;
-    memcpy(o, w, fn_at * 4), p = fn_at;
+    for (uint64_t i = 0; i < fn_at;) {
+        if (i < 5) { o[p++] = w[i++]; continue; }
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        const uint32_t *a = w + i + 1;
+        memcpy(o + p, w + i, len * 4), p += len;
+        if (op == OP_DECORATE && len >= 3 && a[0] < bound && a[1] == DEC_NO_CONTRACTION && nc_t[a[0]] && need_nc[a[0]] == 1) {
+            need_nc[a[0]] = 2;
+            o[p++] = 3u << 16 | OP_DECORATE, o[p++] = nc_t[a[0]], o[p++] = DEC_NO_CONTRACTION;
+        }
+        i += len;
+    }
     for (int c = 1; c <= 4; c++) {
         if (!newbool[c]) continue;
         if (c == 1) o[p++] = 2u << 16 | OP_TYPE_BOOL, o[p++] = boolt[1];
@@ -1712,7 +1733,7 @@ static uint32_t *spirv_fmz(const uint32_t *w, uint64_t n, int mode, uint64_t *ou
         int is_mul = op == OP_FMUL && len == 5, is_fma = op == OP_EXT_INST && len == 8 && glsl && a[2] == glsl && a[3] == EXT_FMA;
         if ((is_mul || is_fma) && a[0] < bound && f32[a[0]]) {
             uint32_t T = a[0], r = a[1], x = a[is_mul ? 2 : 4], y = a[is_mul ? 3 : 5], B = boolt[comps[T]], N = nullc[T];
-            uint32_t t = nb++, za = nb++, zb = nb++, z = nb++;
+            uint32_t t = (r < bound && nc_t[r]) ? nc_t[r] : nb++, za = nb++, zb = nb++, z = nb++;
             if (is_mul) o[p++] = 5u << 16 | OP_FMUL, o[p++] = T, o[p++] = t, o[p++] = x, o[p++] = y;
             else o[p++] = 8u << 16 | OP_EXT_INST, o[p++] = T, o[p++] = t, o[p++] = glsl, o[p++] = EXT_FMA, o[p++] = x, o[p++] = y, o[p++] = a[6];
             o[p++] = 5u << 16 | OP_FORD_EQUAL, o[p++] = B, o[p++] = za, o[p++] = x, o[p++] = N;
@@ -1728,7 +1749,7 @@ static uint32_t *spirv_fmz(const uint32_t *w, uint64_t n, int mode, uint64_t *ou
     o[3] = nb;
     *out_n = p;
     *n_mul = mul, *n_fma = fma;
-    free(comps), free(f32), free(nullc), free(need);
+    free(comps), free(f32), free(nullc), free(need), free(has_nc), free(need_nc), free(nc_t);
     return o;
 }
 
@@ -1987,9 +2008,14 @@ static PipeMod make_stage_mod_linked(const GfxShader *src, const uint32_t *w, ui
         fmz = spirv_fmz(w, words, fmz_mode, &fmz_n, &nm, &nf);
         if (fmz) {
             w = fmz, words = fmz_n;
-            uint64_t h = 0xcbf29ce484222325ull;
-            for (uint64_t i = 0; i < words * 4; i++) h = (h ^ ((const uint8_t *)w)[i]) * 0x100000001b3ull;
-            rt_log("vk: FMZ rewrite %016llx mul=%u fma=%u", (unsigned long long)h, nm, nf);
+            static volatile int32_t fmz_logged;
+            int32_t ln = plat_inc32(&fmz_logged);
+            if (ln <= 8) {
+                uint64_t h = 0xcbf29ce484222325ull;
+                for (uint64_t i = 0; i < words * 4; i++) h = (h ^ ((const uint8_t *)w)[i]) * 0x100000001b3ull;
+                rt_log("vk: FMZ rewrite %016llx mul=%u fma=%u%s", (unsigned long long)h, nm, nf,
+                       ln == 8 ? " (further rewrites muted)" : "");
+            }
         }
     }
     spv_dump(w, words, src);
